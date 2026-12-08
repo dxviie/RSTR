@@ -28,7 +28,7 @@ export interface ShippedVersion {
 }
 
 export const STAGES: { stage: Stage; label: string }[] = [
-	{ stage: 'now', label: 'on the bed now' },
+	{ stage: 'now', label: 'coming soon' },
 	{ stage: 'next', label: 'up next' },
 	{ stage: 'later', label: 'later' }
 ];

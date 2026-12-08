@@ -1,10 +1,11 @@
 <script lang="ts">
 	// The roadmap: two sheets side by side. The work order on the left lists
-	// what's on the bed now, up next and later, each line a GitHub issue
-	// people can vote on. The plot log on the right lists every version that
-	// shipped, read from CHANGELOG.md, each stamped with its version number and
-	// linked to its release notes. Asking for something goes through the
-	// "suggest something" issue form.
+	// what's coming soon, up next and later, each line a GitHub issue people
+	// can vote on. The plot log on the right lists every version that shipped,
+	// read from CHANGELOG.md, each stamped with its version number and linked
+	// to its release notes. On phones the log keeps only the current version
+	// and points to the release notes for the rest. Asking for something goes
+	// through the "suggest something" issue form.
 	import { reveal } from '$lib/landing/reveal';
 	import {
 		RELEASES_URL,
@@ -73,7 +74,9 @@
 			</article>
 
 			<article class="sheet log" use:reveal aria-labelledby="roadmap-log">
-				<h3 id="roadmap-log" class="kicker">shipped</h3>
+				<h3 id="roadmap-log" class="kicker">
+					<span class="wide">shipped</span><span class="narrow">current version</span>
+				</h3>
 				<ol>
 					{#each SHIPPED as release (release.version)}
 						<li>
@@ -85,6 +88,13 @@
 						</li>
 					{/each}
 				</ol>
+				{#if SHIPPED.length > 1}
+					<p class="earlier">
+						<a href={RELEASES_URL} target="_blank" rel="noopener"
+							>v{SHIPPED[1].version} and earlier: see the release notes</a
+						>
+					</p>
+				{/if}
 			</article>
 		</div>
 
@@ -266,6 +276,46 @@
 
 	.summary {
 		grid-area: summary;
+	}
+
+	/* phones: only the current version, the rest is a link away */
+	.earlier {
+		display: none;
+		margin-top: 0.4rem;
+		padding-top: 0.6rem;
+		border-top: 1px dashed var(--border-strong);
+		font-family: 'mono-light', monospace;
+		font-size: 0.8rem;
+	}
+
+	.earlier a {
+		color: var(--muted);
+		border-bottom: 1px dashed var(--muted);
+	}
+
+	.earlier a:hover {
+		color: var(--ink);
+		border-bottom-color: var(--magenta);
+	}
+
+	@media (max-width: 51.99rem) {
+		.log li:not(:first-child) {
+			display: none;
+		}
+
+		.earlier {
+			display: block;
+		}
+
+		.kicker .wide {
+			display: none;
+		}
+	}
+
+	@media (min-width: 52rem) {
+		.kicker .narrow {
+			display: none;
+		}
 	}
 
 	.empty {
