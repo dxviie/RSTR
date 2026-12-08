@@ -1,0 +1,35 @@
+name: Something's broken
+description: RSTR does something it shouldn't, or doesn't do something it should.
+labels: ['bug', 'needs-triage']
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: And what did you expect instead? Screenshots welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How do I make it happen?
+      placeholder: |
+        1. load a video in the studio
+        2. drag the frame window to the end
+        3. …
+  - type: input
+    id: version
+    attributes:
+      label: RSTR version
+      description: Shown at the bottom of every page, e.g. v2.3.0.
+  - type: input
+    id: device
+    attributes:
+      label: Browser and device
+      placeholder: e.g. Safari on an iPhone 15, Firefox on Windows
+  - type: textarea
+    id: preset
+    attributes:
+      label: Preset
+      description: If it's about a render, the preset file (presets → export .json) lets me reproduce it exactly.
+      render: json

@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { VERSION, releaseUrl } from '$lib/version';
+
 	const { align = 'center' }: { align?: 'center' | 'right' } = $props();
 </script>
 
@@ -9,6 +11,11 @@
 	</p>
 	<p class="line">KvK - 87650770</p>
 	<p class="line">BTW - NL004463884B92</p>
+	<p class="line">
+		<a href={releaseUrl()} target="_blank" rel="noopener" title="what's new in this version"
+			>RSTR v{VERSION}</a
+		>
+	</p>
 </div>
 
 <style>
