@@ -33,7 +33,13 @@ export const STAGES: { stage: Stage; label: string }[] = [
 	{ stage: 'later', label: 'later' }
 ];
 
-export const UPCOMING: RoadmapItem[] = [];
+export const UPCOMING: RoadmapItem[] = [
+	{ title: 'zoom into your artwork on the canvas', issue: 42, stage: 'now' },
+	{ title: 'background removal, for any subject', issue: 46, stage: 'next' },
+	{ title: 'more fills: cross-hatch, stipple, contours, symbols', issue: 43, stage: 'next' },
+	{ title: 'several pictures in one plot, placed freely', issue: 45, stage: 'later' },
+	{ title: 'halftone and dithering', issue: 44, stage: 'later' }
+];
 
 export const issueUrl = (issue: number) => `${REPO_URL}/issues/${issue}`;
 export const SUGGEST_URL = `${REPO_URL}/issues/new?template=feature_request.yml`;
