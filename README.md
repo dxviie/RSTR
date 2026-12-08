@@ -169,7 +169,7 @@ To release:
    ```bash
    git fetch origin && git tag -a v2.4.0 -m "RSTR 2.4.0" origin/main && git push origin v2.4.0
    ```
-   The **Release** workflow (`.github/workflows/release.yml`) turns the tag into a GitHub release, with that version's changelog section as its notes. A `-beta`/`-rc` suffix makes it a pre-release.
+   The **Release** workflow (`.github/workflows/release.yml`) turns the tag into a GitHub release, with that version's changelog section as its notes. A `-beta`/`-rc` suffix makes it a pre-release. To refresh a release's notes after editing the changelog, run the workflow by hand: `gh workflow run release.yml -f tag=v2.4.0`.
 
 Planned work lives in GitHub issues: requests come in through the **Suggest something** issue form, and what's picked up goes on the roadmap in `src/lib/landing/roadmap.ts`.
 

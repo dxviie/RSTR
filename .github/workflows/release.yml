@@ -12,11 +12,12 @@ name: Release
 #      "version": "2.4.0" in package.json
 #   2. git tag -a v2.4.0 -m "RSTR 2.4.0" origin/main && git push origin v2.4.0
 #
-# Run it by hand from the Actions tab, with a tag, to refresh an existing
-# release's notes after editing the changelog.
-#
-# GitHub creates no tag events when more than three tags are pushed at once,
-# so push older tags one at a time.
+# Run it by hand (Actions tab, or `gh workflow run release.yml -f tag=v2.3.0`)
+# to refresh a release's notes after editing the changelog, and for tags on
+# commits from before this workflow existed: a pushed tag runs the workflow
+# file of the commit it points at, so those tags never trigger it.
+# GitHub also creates no tag events when more than three tags are pushed at
+# once.
 
 on:
   push:
