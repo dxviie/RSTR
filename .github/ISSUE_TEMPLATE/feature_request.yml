@@ -1,0 +1,30 @@
+name: Suggest something
+description: An idea, a feature you'd like, or something that could work better.
+labels: ['request', 'needs-triage']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time! Have a quick look at the [open issues](https://github.com/dxviie/RSTR/issues) and the roadmap on [rstr.d17e.dev](https://rstr.d17e.dev/#roadmap) first. If your idea is already there, a 👍 on that issue counts as a vote, and that's how I decide what comes first.
+  - type: textarea
+    id: what
+    attributes:
+      label: What would you like RSTR to do?
+      placeholder: e.g. let me pick a different hatch angle per region by hand
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: What would you use it for?
+      description: The picture, plot or workflow behind the request. Examples, sketches and screenshots help a lot.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part of RSTR?
+      options:
+        - the studio
+        - prep
+        - ordering a plot
+        - the landing or help page
+        - something else

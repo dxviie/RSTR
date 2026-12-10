@@ -99,6 +99,7 @@ Other notable areas:
 - `src/service-worker.ts` — precaches the app shell so it works offline; RSTR is an installable PWA.
 - `workers/order-upload/` — the Cloudflare Worker behind **⚡ order this plot**: takes the exported plot SVG (only the drawn lines — never the source image), verifies it against its design fingerprint and stores it, rate-limited, in a private R2 bucket. Studio inquiries use it too when the design goes along. Deploy and retention notes live in `workers/order-upload/README.md`.
 - `src/lib/rstr2/order.ts` · `orderForm.ts` · `src/lib/components/TallyEmbed.svelte` — the plot funnel, built on two Tally forms: the order form (a priced design, straight to payment) and the inquiry form (a free chat about a plot, from the landing page or the studio). `order.ts` decides what can be ordered, prices it and builds both forms' hidden fields. `TallyEmbed` shows either form in a page's own dialog and falls back to a plain link when a content blocker stops the iframe. The landing page's #madewithrstr section embeds a third form the same way: the share form (`src/lib/landing/share.ts`), where people who'd rather not post their work send it to me directly.
+- `src/lib/landing/roadmap.ts` · `src/lib/landing/paper/Roadmap.svelte` — the landing page's **roadmap**: upcoming work listed by hand, each item linked to its GitHub issue (where people vote with a 👍), next to the shipped versions, which are read straight from `CHANGELOG.md`. `src/lib/version.ts` exposes the running version (from `package.json`) to the footer.
 
 ### Routes
 
@@ -154,6 +155,23 @@ npm run preview
 | `npm run check`     | Type-check with `svelte-check`.       |
 | `npm run lint`      | Prettier check + ESLint.              |
 | `npm run format`    | Format with Prettier.                 |
+
+---
+
+## Versions & releases
+
+RSTR follows [semantic versioning](https://semver.org), read for a web app: a **major** is a new generation of the tool or a change that breaks saved presets or links, a **minor** is a feature worth announcing, a **patch** is a fix. `CHANGELOG.md` has every version and its notes; the running version shows in the footer.
+
+To release:
+
+1. In a PR, rename the changelog's `## Unreleased` section to `## 2.4.0 · YYYY-MM-DD` (with a bold one-line summary under it) and set `"version": "2.4.0"` in `package.json` (`npm version 2.4.0 --no-git-tag-version` also updates the lockfile). Merge it.
+2. Tag the merge commit and push the tag:
+   ```bash
+   git fetch origin && git tag -a v2.4.0 -m "RSTR 2.4.0" origin/main && git push origin v2.4.0
+   ```
+   The **Release** workflow (`.github/workflows/release.yml`) turns the tag into a GitHub release, with that version's changelog section as its notes. A `-beta`/`-rc` suffix makes it a pre-release. To refresh a release's notes after editing the changelog, run the workflow by hand: `gh workflow run release.yml -f tag=v2.4.0`.
+
+Planned work lives in GitHub issues: requests come in through the **Suggest something** issue form, and what's picked up goes on the roadmap in `src/lib/landing/roadmap.ts`.
 
 ---
 

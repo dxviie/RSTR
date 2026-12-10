@@ -19,6 +19,7 @@
 	import HowItWorks from '$lib/landing/paper/HowItWorks.svelte';
 	import MadeWith from '$lib/landing/paper/MadeWith.svelte';
 	import Plotter from '$lib/landing/paper/Plotter.svelte';
+	import Roadmap from '$lib/landing/paper/Roadmap.svelte';
 	import Story from '$lib/landing/paper/Story.svelte';
 	import Yours from '$lib/landing/paper/Yours.svelte';
 	import { landingInquiryFields } from '$lib/rstr2/order';
@@ -63,6 +64,7 @@
 		<HowItWorks onzoom={openImage} onask={() => (asking = true)} />
 		<Yours />
 		<MadeWith onopen={openPlot} onsend={() => (sending = true)} />
+		<Roadmap />
 		<Story />
 	</main>
 
