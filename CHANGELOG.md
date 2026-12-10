@@ -15,6 +15,7 @@ Versions up to 2.3.0 were tagged after the fact, on the commit that was live at 
 - Version numbers: the footer shows which version is running, with a link to its release notes.
 - A roadmap on the landing page: what's planned, what shipped, and a way to suggest something.
 - Issue forms for requests and bug reports, and a release workflow that publishes each version tag with its changelog section.
+- The landing page's story has new copy and a link to the project page, signed off in my own handwriting.
 
 ## 2.3.0 · 2026-10-02
 
