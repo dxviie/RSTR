@@ -29,15 +29,19 @@
 				<a href="https://genuary24.d17e.dev/?prompt=5" target="_blank" rel="noopener"
 					><em>"In the style of Vera Molnár (1924-2023)"</em></a
 				>, and never really stopped. One experiment turned into the studio you see now. The
-				<a href="/classic">original version</a> still runs if you're feeling nostalgic.
+				<a href="/classic">original version</a> is also still available in case you're feeling nostalgic.
 			</p>
 			<p>
 				It's made by me, David Vandenbogaerde, or
 				<a href="https://www.d17e.dev" target="_blank" rel="noopener">d17e</a> for short. I'm a software
-				engineer and artist living in Amsterdam 🇳🇱. Ever since I got a plotter, I've been looking for
-				new ways to turn images into something it can draw.
+				engineer and artist living in Amsterdam 🇳🇱. Ever since I got myself a plotter, I've been looking
+				for new and interesting ways to turn images into something I can send to my plotter...
 			</p>
-			<p>That's why RSTR exists. I hope you like it.</p>
+			<p>
+				And that's how RSTR became a thing. In case you want to know more check out the
+				<a href="https://www.d17e.dev/projects/rstr/" target="_blank" rel="noopener">project page</a
+				> on my website.
+			</p>
 			<div class="sign">
 				<Signature />
 			</div>
@@ -137,7 +141,6 @@
 		display: flex;
 		justify-content: flex-end;
 		margin-top: 0.5rem;
-		margin-right: -0.5rem;
 	}
 
 	.go {
