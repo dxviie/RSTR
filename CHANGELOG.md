@@ -12,6 +12,7 @@ Versions up to 2.3.0 were tagged after the fact, on the commit that was live at 
 
 ## Unreleased
 
+- Studio: zoom into the artwork on the canvas. Scroll or pinch to zoom, drag to move around, double-click to zoom in or see the whole sheet. Nothing re-renders, the lines stay sharp, and the zoom holds while you change settings. Moving the input inside the sheet is now its own mode. Switch to it with the arrows button on the canvas, or press R.
 - Version numbers: the footer shows which version is running, with a link to its release notes.
 - A roadmap on the landing page: what's planned, what shipped, and a way to suggest something.
 - Issue forms for requests and bug reports, and a release workflow that publishes each version tag with its changelog section.

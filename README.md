@@ -16,7 +16,7 @@ RSTR splits a picture into regions of similar tone and refills each one with par
 
 | #   | Section          | What it does                                                                                                                                                         |
 | --- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | **image**        | Load a picture or video, crop/reposition it right on the render (drag, zoom, rotate) and tune it (brightness, contrast, gamma, saturation, vibrance) before tracing. |
+| 1   | **image**        | Load a picture or video, reposition it on the render (drag, zoom, rotate) and tune it (brightness, contrast, gamma, saturation, vibrance). Zoom in to see the lines. |
 | 2   | **video**        | Frame rate and export window — shown while a video is loaded.                                                                                                        |
 | 3   | **segmentation** | How the image is carved into tonal regions (watershed, posterize, k-means, SLIC).                                                                                    |
 | 4   | **lines**        | Pen width, the ink threshold band (low/high pass), how ink intensity turns into line spacing — and the optional hand-drawn wobble.                                   |
@@ -34,7 +34,7 @@ RSTR splits a picture into regions of similar tone and refills each one with par
 RSTR is a fully client-side image pipeline. An image (or a single video frame) flows through a chain of stages, each one a self-contained function over flat typed arrays:
 
 ```
-image → crop/reposition view (drag · zoom · rotate on the render)
+image → crop/reposition view (drag · zoom · rotate on the render, in reposition mode)
       → optional output format (fixed page frame, margin masked)
       → pixels → cell grid → color adjust → per-layer channel extract
       → segmentation (watershed | posterize | k-means | SLIC)
@@ -71,7 +71,8 @@ The engine (`src/lib/rstr2/`) is pure TypeScript with no framework imports, so i
 
 | File                                                                              | Responsibility                                                                                                                                                                                                                       |
 | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `viewTransform.ts`                                                                | The crop/reposition view: pan/zoom/rotate math behind the stage gestures, applied where source pixels are extracted.                                                                                                                 |
+| `viewTransform.ts`                                                                | The crop/reposition view: pan/zoom/rotate math behind the stage gestures in reposition mode, applied where source pixels are extracted.                                                                                              |
+| `inspectView.ts`                                                                  | The inspect view: zooming into the finished artwork on the stage. Display only, it never reaches the pipeline or an export.                                                                                                          |
 | `outputFormat.ts`                                                                 | Optional fixed output pages: the format catalog (A/B series, US, squares, Axi beds, custom), orientation and the masked-margin math.                                                                                                 |
 | `grid.ts`                                                                         | Downsample the source image to the working cell grid.                                                                                                                                                                                |
 | `imageAdjust.ts`                                                                  | Brightness / contrast / gamma / saturation / vibrance.                                                                                                                                                                               |
