@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { flushSync, onMount } from 'svelte';
+	import { flushSync, onMount, untrack } from 'svelte';
 	import { replaceState } from '$app/navigation';
 	import { page } from '$app/state';
 	import { exampleById } from '$lib/rstr2/examples';
@@ -89,6 +89,21 @@
 		type Point
 	} from '$lib/rstr2/viewTransform';
 	import {
+		fitInspectView,
+		inspectTransform,
+		inspectViewsEqual,
+		isInspectZoomed,
+		isOnSheet,
+		panInspect,
+		pinchInspect,
+		refitInspectView,
+		rideAlongTransform,
+		sharpMapping,
+		zoomInspectAt,
+		type InspectView,
+		type StageGeometry
+	} from '$lib/rstr2/inspectView';
+	import {
 		autoOrientation,
 		clampMarginMm,
 		CUSTOM_FORMAT_ID,
@@ -140,6 +155,15 @@
 	interface LayerResult {
 		layerId: string;
 		regions: RenderRegion[];
+	}
+
+	/** one layer's finished lines, as the zoomed stage redraws them */
+	interface SharpLayer {
+		color: string;
+		penWidthPx: number;
+		segments: HatchSegments[];
+		/** the hand-drawn variants, drawn in place of the segments while wobble is on */
+		polylines: HatchPolyline[][] | null;
 	}
 
 	interface PreviewBase {
@@ -309,6 +333,33 @@
 	// like the adjust preview: while the user reframes, the stage shows the
 	// (transformed) source instead of the not-yet-recomputed hatch render
 	const showCropPreview = $derived((cropActive || cropPending) && !showAdjustPreview);
+
+	// The stage has two modes. Inspect, the default, zooms and pans the
+	// finished artwork and changes nothing but the view. Reposition hands the
+	// same gestures to the crop above, which re-runs the pipeline.
+	type StageMode = 'inspect' | 'reposition';
+	let stageMode = $state('inspect' as StageMode);
+	// Display only: this never reaches the pipeline or an export. It survives
+	// re-renders (zoom into an eye, move a slider, still on the eye) and goes
+	// back to the fit with a new source, a reshaped frame or a reposition.
+	const inspect: InspectView = $state(fitInspectView());
+	const inspectZoomed = $derived(isInspectZoomed(inspect));
+	// every render surface carries the same transform, so whichever one is up
+	// shows the same spot of the sheet
+	const sheetTransform = $derived(inspectTransform(inspect));
+	// an eased jump of the view (fit, double-click zoom) is in flight
+	let viewAnimating = $state(false);
+	// the zoomed lines, redrawn at screen resolution over the scaled bitmap
+	let sharpCanvas: HTMLCanvasElement | undefined = $state();
+	let sharpShown = $state(false);
+	// keeps what the sharp canvas shows on the sheet while a gesture moves it
+	let sharpRide = $state('');
+	// counts finished hatch passes: the lines on stage changed
+	let hatchVersion = $state(0);
+	// the stage's own size, so a resize can refit the zoomed view
+	let stageBox = $state({ w: 0, h: 0 });
+	// the label under the mode buttons: the hovered one, or the mode just set
+	let modeTip: StageMode | null = $state(null);
 
 	const status = $state({ busy: false, segMs: 0, hatchMs: 0, regions: 0, lines: 0 });
 
@@ -574,21 +625,36 @@
 	});
 
 	//***************************************************************
-	// 												CROP / REPOSITION
+	// 											INSPECT / REPOSITION
 	//***************************************************************
 
-	// Conventional direct manipulation on the stage: drag pans, the wheel (or
-	// a trackpad pinch, which browsers report as ctrl+wheel) zooms on the
-	// cursor, ⌥+wheel rotates, a double-click resets; on touch, two fingers
-	// drag / pinch / twist while one finger stays with the page scroll. The
-	// hatch render is far too slow to follow a gesture, so while one is in
-	// flight the stage shows the reframed source instead (same pattern as the
-	// adjust preview) and the pipeline re-runs from the committed view.
+	// Direct manipulation on the stage, in two modes.
+	//
+	// Inspect, the default, zooms into the finished artwork: the wheel (or a
+	// trackpad pinch, which browsers report as ctrl+wheel) zooms on the
+	// cursor, drag pans, a double-click zooms in or goes back to the whole
+	// sheet. Nothing re-renders.
+	//
+	// Reposition reframes the input: drag pans, the wheel zooms, ⌥+wheel
+	// rotates, a double-click resets. The hatch render is far too slow to
+	// follow that, so while a gesture is in flight the stage shows the
+	// reframed source instead (same pattern as the adjust preview) and the
+	// pipeline re-runs from the committed view.
+	//
+	// On touch both modes take two fingers (drag and pinch, plus a twist in
+	// reposition) while one finger stays with the page scroll.
 
 	const VIEW_WHEEL_ZOOM = 0.0015; // zoom feel per wheel px
 	const VIEW_PINCH_ZOOM = 0.008; // trackpad pinches report far smaller deltas
 	const VIEW_WHEEL_ROTATE = 0.002; // ⌥+wheel, radians per wheel px
 	const VIEW_COMMIT_MS = 180; // wheel silence before the pipeline re-runs
+	const STAGE_PAD_PX = 12; // how far a zoomed sheet's edge may come in: the stage's own padding
+	const INSPECT_DBLCLICK_ZOOM = 3;
+	const INSPECT_ANIM_MS = 180; // the .animating transition in the styles below
+	const SHARP_DELAY_MS = 90; // view silence before the zoomed lines redraw
+	const SHARP_MAX_DPR = 3;
+	const SHARP_MAX_PX = 12e6; // cap on the sharp canvas's backing store
+	const MODE_TIP_MS = 2600; // how long the label of a mode just set stays up
 
 	// client coords by pointerId — gesture bookkeeping only, nothing renders
 	// from it, so a plain Map avoids reactive overhead on every pointermove
@@ -603,12 +669,15 @@
 	// sources start over; the output width setting itself is kept
 	const resetViewState = () => {
 		Object.assign(view, identityView());
+		Object.assign(inspect, fitInspectView());
+		stageMode = 'inspect';
 		outputFormatId = '';
 		formatOrientation = 'portrait';
 		cropActive = false;
 		cropPending = false;
 		gestureEngaged = false;
 		activePointers.clear();
+		hideModeTip();
 	};
 
 	// format toggles: reshape the frame, recompose the input into it (the
@@ -644,6 +713,8 @@
 
 	const reframeToFormat = () => {
 		if (!sourceEl || !srcWidth) return;
+		// the frame changes shape, so a zoomed view has nothing to hold on to
+		Object.assign(inspect, fitInspectView());
 		// the canvases must take the new frame size before anything draws
 		flushSync();
 		Object.assign(view, defaultView);
@@ -796,6 +867,126 @@
 		commitView();
 	};
 
+	/**
+	 * Where the fitted sheet sits in the stage, css px. All render surfaces
+	 * share one layout box, so whichever is up will do. It is read back
+	 * through the transform on screen right now, which keeps it exact (no
+	 * rounded offsets) while an eased jump is still in flight.
+	 */
+	const stageGeometry = (): StageGeometry | null => {
+		const stage = stageEl;
+		if (!stage) return null;
+		for (const el of [hatchCanvas, cropCanvas, adjustCanvas]) {
+			if (!el) continue;
+			const rect = el.getBoundingClientRect();
+			if (!rect.width || !rect.height) continue;
+			const m = new DOMMatrixReadOnly(getComputedStyle(el).transform);
+			const z = m.a || 1;
+			const box = stage.getBoundingClientRect();
+			return {
+				vw: stage.clientWidth,
+				vh: stage.clientHeight,
+				ox: rect.left - m.e - box.left - stage.clientLeft,
+				oy: rect.top - m.f - box.top - stage.clientTop,
+				w: rect.width / z,
+				h: rect.height / z,
+				pad: STAGE_PAD_PX
+			};
+		}
+		return null;
+	};
+
+	/** client coords -> the stage box the inspect view is measured in */
+	const clientToStage = (clientX: number, clientY: number): Point | null => {
+		const stage = stageEl;
+		if (!stage) return null;
+		const box = stage.getBoundingClientRect();
+		return {
+			x: clientX - box.left - stage.clientLeft,
+			y: clientY - box.top - stage.clientTop
+		};
+	};
+
+	// the geometry the zoomed view was last set under: a resize refits from it
+	let inspectGeo: StageGeometry | null = null;
+	let viewAnimTimer: ReturnType<typeof setTimeout> | undefined;
+
+	const setInspect = (next: InspectView, geo: StageGeometry | null, animate = false) => {
+		if (geo) inspectGeo = geo;
+		if (inspectViewsEqual(next, inspect)) return;
+		clearTimeout(viewAnimTimer);
+		viewAnimating = animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		if (viewAnimating) {
+			viewAnimTimer = setTimeout(() => (viewAnimating = false), INSPECT_ANIM_MS + 40);
+		}
+		Object.assign(inspect, next);
+	};
+
+	const fitInspect = () => setInspect(fitInspectView(), null, true);
+
+	const inspectBadge = $derived(
+		`${inspect.z >= 10 ? inspect.z.toFixed(0) : inspect.z.toFixed(1)}×`
+	);
+
+	let modeTipTimer: ReturnType<typeof setTimeout> | undefined;
+	const showModeTip = (mode: StageMode, ms = 0) => {
+		clearTimeout(modeTipTimer);
+		modeTip = mode;
+		if (ms) modeTipTimer = setTimeout(() => (modeTip = null), ms);
+	};
+	const hideModeTip = () => {
+		clearTimeout(modeTipTimer);
+		modeTip = null;
+	};
+
+	const setStageMode = (mode: StageMode) => {
+		if (!sourceEl) return;
+		// the icon buttons carry no text, so say what was just switched on
+		showModeTip(mode, MODE_TIP_MS);
+		if (mode === stageMode) return;
+		activePointers.clear();
+		gestureEngaged = false;
+		if (mode === 'reposition') {
+			// reframing works on the whole sheet
+			fitInspect();
+		} else {
+			// a reframe still waiting out its wheel pause lands now
+			clearTimeout(cropIdleTimer);
+			if (cropActive) commitView();
+		}
+		stageMode = mode;
+	};
+
+	const toggleStageMode = () => setStageMode(stageMode === 'inspect' ? 'reposition' : 'inspect');
+
+	/** keys typed here are text (or pick an option), not shortcuts */
+	const typingTarget = (target: EventTarget | null): boolean => {
+		if (!(target instanceof HTMLElement)) return false;
+		if (target.isContentEditable) return true;
+		if (target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
+		return (
+			target instanceof HTMLInputElement &&
+			!['range', 'checkbox', 'radio', 'button', 'color'].includes(target.type)
+		);
+	};
+
+	const onWindowKeyDown = (event: KeyboardEvent) => {
+		if (orderDialog !== 'closed') {
+			if (event.key === 'Escape') closeOrderDialog();
+			return;
+		}
+		if (!sourceEl) return;
+		if (event.key === 'Escape') {
+			if (stageMode === 'reposition') setStageMode('inspect');
+			return;
+		}
+		if (event.key !== 'r' && event.key !== 'R') return;
+		if (event.ctrlKey || event.metaKey || event.altKey || event.repeat) return;
+		if (typingTarget(event.target)) return;
+		event.preventDefault();
+		toggleStageMode();
+	};
+
 	/** overlays on the stage (timeline, chips…) keep their own interactions */
 	const gestureTarget = (event: Event): boolean => {
 		const target = event.target as HTMLElement | null;
@@ -811,9 +1002,11 @@
 		// two fingers engage immediately; mouse/pen wait for a real move so a
 		// plain click stays a click. One finger alone belongs to page scroll.
 		if (activePointers.size === 2) {
-			touchRawRotation = view.rotation;
 			gestureEngaged = true;
-			engageCrop();
+			if (stageMode === 'reposition') {
+				touchRawRotation = view.rotation;
+				engageCrop();
+			}
 		}
 	};
 
@@ -823,10 +1016,23 @@
 		const cur = { x: event.clientX, y: event.clientY };
 
 		if (activePointers.size >= 2) {
-			// two fingers: pan + pinch zoom + twist in one similarity step
 			const other = [...activePointers.entries()].find(([id]) => id !== event.pointerId);
 			if (!other) return;
 			activePointers.set(event.pointerId, cur);
+			if (stageMode === 'inspect') {
+				// two fingers: the sheet follows their midpoint and zooms with
+				// their spread; a twist means nothing here
+				const geo = stageGeometry();
+				const b = other[1];
+				const from = clientToStage((prev.x + b.x) / 2, (prev.y + b.y) / 2);
+				const to = clientToStage((cur.x + b.x) / 2, (cur.y + b.y) / 2);
+				const spread = Math.hypot(prev.x - b.x, prev.y - b.y);
+				if (!geo || !from || !to || !spread) return;
+				const k = Math.hypot(cur.x - b.x, cur.y - b.y) / spread;
+				setInspect(pinchInspect(inspect, from, to, k, geo), geo);
+				return;
+			}
+			// two fingers: pan + pinch zoom + twist in one similarity step
 			const a0 = clientToFrame(prev.x, prev.y);
 			const b0 = clientToFrame(other[1].x, other[1].y);
 			const a1 = clientToFrame(cur.x, cur.y);
@@ -848,12 +1054,22 @@
 			activePointers.set(event.pointerId, cur);
 			return;
 		}
+		if (stageMode === 'inspect' && !inspectZoomed) {
+			// the whole sheet is in view: nowhere to drag it
+			activePointers.set(event.pointerId, cur);
+			return;
+		}
 		if (!gestureEngaged && Math.hypot(cur.x - prev.x, cur.y - prev.y) < 2) return;
 		if (!gestureEngaged) {
 			gestureEngaged = true;
-			engageCrop();
+			if (stageMode === 'reposition') engageCrop();
 		}
 		activePointers.set(event.pointerId, cur);
+		if (stageMode === 'inspect') {
+			const geo = stageGeometry();
+			if (geo) setInspect(panInspect(inspect, cur.x - prev.x, cur.y - prev.y, geo), geo);
+			return;
+		}
 		const from = clientToFrame(prev.x, prev.y);
 		const to = clientToFrame(cur.x, cur.y);
 		if (!from || !to) return;
@@ -868,30 +1084,54 @@
 		if (!activePointers.delete(event.pointerId)) return;
 		const ended =
 			event.pointerType === 'touch' ? activePointers.size < 2 : activePointers.size === 0;
-		if (ended && gestureEngaged) {
-			gestureEngaged = false;
-			commitView();
-		}
+		if (!ended || !gestureEngaged) return;
+		gestureEngaged = false;
+		if (stageMode === 'reposition') commitView();
+		// the redraw skipped the moving view: it is due once this one rests
+		else scheduleSharp();
 	};
 
 	const onStageDblClick = (event: MouseEvent) => {
-		if (!sourceEl || viewIsDefault || !gestureTarget(event)) return;
+		if (!sourceEl || !gestureTarget(event)) return;
+		if (stageMode === 'reposition') {
+			if (viewIsDefault) return;
+			event.preventDefault();
+			resetView();
+			return;
+		}
+		const geo = stageGeometry();
+		const q = clientToStage(event.clientX, event.clientY);
+		if (!geo || !q) return;
 		event.preventDefault();
-		resetView();
+		if (inspectZoomed) fitInspect();
+		// from the whole sheet, zoom in on the spot that was hit
+		else if (isOnSheet(inspect, q, geo)) {
+			setInspect(zoomInspectAt(inspect, q, INSPECT_DBLCLICK_ZOOM, geo), geo, true);
+		}
 	};
 
 	const onStageWheel = (event: WheelEvent) => {
 		if (!sourceEl || !imgWidth || !gestureTarget(event)) return;
 		const pinch = event.ctrlKey || event.metaKey;
+		// ⌥ + wheel turns the input, which only reposition does
+		const rotate = stageMode === 'reposition' && event.altKey && !pinch;
 		// in the stacked mobile layout the wheel belongs to the page scroll —
 		// zooming there needs ctrl/cmd (a trackpad pinch reports exactly that)
-		if (!pinch && !event.altKey && window.matchMedia('(max-width: 900px)').matches) return;
+		if (!pinch && !rotate && window.matchMedia('(max-width: 900px)').matches) return;
 		event.preventDefault();
 		// normalize line/page delta modes to px-ish units
 		const raw = event.deltaY !== 0 ? event.deltaY : event.deltaX;
 		const delta = event.deltaMode === 1 ? raw * 40 : event.deltaMode === 2 ? raw * 400 : raw;
+		if (stageMode === 'inspect') {
+			const geo = stageGeometry();
+			const q = clientToStage(event.clientX, event.clientY);
+			if (!geo || !q) return;
+			const k = Math.exp(-delta * (pinch ? VIEW_PINCH_ZOOM : VIEW_WHEEL_ZOOM));
+			setInspect(zoomInspectAt(inspect, q, k, geo), geo);
+			return;
+		}
 		engageCrop();
-		if (event.altKey && !pinch) {
+		if (rotate) {
 			// ⌥ + wheel turns the image around the frame center
 			const c = { x: imgWidth / 2, y: imgHeight / 2 };
 			const dphi = -delta * VIEW_WHEEL_ROTATE;
@@ -941,17 +1181,23 @@
 			lastScale = 1;
 			lastRotation = 0;
 			if (!sourceEl || activePointers.size > 0 || !gestureTarget(event)) return;
-			engageCrop();
+			if (stageMode === 'reposition') engageCrop();
 		};
 		const onGestureChange = (event: Event) => {
 			event.preventDefault();
 			if (!sourceEl || !imgWidth || activePointers.size > 0 || !gestureTarget(event)) return;
 			const g = event as SafariGestureEvent;
-			const q = clientToFrame(g.clientX, g.clientY) ?? { x: imgWidth / 2, y: imgHeight / 2 };
 			const k = g.scale / lastScale;
 			const dphi = ((g.rotation - lastRotation) * Math.PI) / 180;
 			lastScale = g.scale;
 			lastRotation = g.rotation;
+			if (stageMode === 'inspect') {
+				const geo = stageGeometry();
+				const at = clientToStage(g.clientX, g.clientY);
+				if (geo && at) setInspect(zoomInspectAt(inspect, at, k, geo), geo);
+				return;
+			}
+			const q = clientToFrame(g.clientX, g.clientY) ?? { x: imgWidth / 2, y: imgHeight / 2 };
 			Object.assign(
 				view,
 				applyGesture(view, { k, dphi, from: q, to: q }, imgWidth, imgHeight, srcWidth, srcHeight)
@@ -983,8 +1229,169 @@
 		return deg === 0 ? zoom : `${zoom} ∠${deg}°`;
 	});
 
+	const INSPECT_TIP =
+		'zoom into the artwork: scroll to zoom · drag to move around · double-click to zoom in or back out. On touch, pinch with two fingers. Nothing re-renders.';
 	const CROP_TIP =
-		'reframe the input: drag to move · scroll to zoom · ⌥ scroll to rotate · double-click for the full image — on touch, drag/pinch/twist with two fingers';
+		'reframe the input: drag to move · scroll to zoom · ⌥ scroll to rotate · double-click for the full image. On touch, drag/pinch/twist with two fingers.';
+	// no hint while zoomed in: it would pop up right over the spot being looked at
+	const stageTip = $derived(
+		stageMode === 'reposition' ? CROP_TIP : inspectZoomed ? null : INSPECT_TIP
+	);
+	const MODE_TIPS: Record<StageMode, string> = {
+		inspect: 'inspect: zoom into the artwork',
+		reposition: 'reposition: move, zoom and rotate the input'
+	};
+
+	//***************************************************************
+	// 													ZOOMED LINES
+	//***************************************************************
+
+	// Zooming scales the hatch canvas with a CSS transform, which follows a
+	// gesture for free but blurs. Once the view rests, the lines in view are
+	// redrawn from the segments the last hatch pass left behind, at screen
+	// resolution, on a canvas that covers the stage. Until the next redraw
+	// that canvas rides along with the gesture under a matching transform.
+	// Segmentation and hatching never re-run for this, and the hatch canvas
+	// itself is never touched: the PNG export reads it as before.
+
+	let sharpLayers: SharpLayer[] = [];
+	let sharpFrameW = 0; // the frame the lines were hatched for
+	let sharpFrameH = 0;
+	// a re-render is under way: sharpLayers still holds the lines before it
+	let sharpStale = false;
+	let hatchPasses = 0;
+	// what the sharp canvas shows right now
+	let sharpDrawn: { view: InspectView; geo: StageGeometry } | null = null;
+	let sharpTimer: ReturnType<typeof setTimeout> | undefined;
+
+	const sharpWanted = $derived(
+		stageMode === 'inspect' && inspectZoomed && hatchReady && !showAdjustPreview && !showCropPreview
+	);
+
+	const hideSharp = () => {
+		sharpShown = false;
+		sharpDrawn = null;
+		sharpRide = '';
+	};
+
+	const scheduleSharp = () => {
+		clearTimeout(sharpTimer);
+		sharpTimer = setTimeout(drawSharp, SHARP_DELAY_MS);
+	};
+
+	const drawSharp = () => {
+		clearTimeout(sharpTimer);
+		// a moving view is not worth a redraw: pointer-up and the end of an
+		// eased jump both come back here
+		if (gestureEngaged || viewAnimating) return;
+		const canvas = sharpCanvas;
+		const geo = sharpWanted ? stageGeometry() : null;
+		// lines from before a re-render stay up if they already were, but are
+		// not brought back over the render in progress
+		if (!canvas || !geo || !sharpFrameW || (sharpStale && !sharpShown)) {
+			hideSharp();
+			return;
+		}
+		const dpr = Math.min(
+			window.devicePixelRatio || 1,
+			SHARP_MAX_DPR,
+			Math.sqrt(SHARP_MAX_PX / (geo.vw * geo.vh))
+		);
+		const view: InspectView = { z: inspect.z, x: inspect.x, y: inspect.y };
+		const map = sharpMapping(view, geo, sharpFrameW, dpr);
+		// the bitmap still has a pixel or more for every screen pixel: a
+		// redraw could not add detail
+		if (map.scale <= 1) {
+			hideSharp();
+			return;
+		}
+		const w = Math.round(geo.vw * dpr);
+		const h = Math.round(geo.vh * dpr);
+		if (canvas.width !== w) canvas.width = w;
+		if (canvas.height !== h) canvas.height = h;
+		const ctx = canvas.getContext('2d');
+		if (!ctx) return;
+		ctx.setTransform(1, 0, 0, 1, 0, 0);
+		ctx.globalCompositeOperation = 'source-over';
+		ctx.globalAlpha = 1;
+		ctx.clearRect(0, 0, w, h);
+		// from here on the context draws in frame px, like the pipeline
+		ctx.setTransform(map.scale, 0, 0, map.scale, map.tx, map.ty);
+		ctx.fillStyle = '#FFFEF7'; // warm paper white
+		ctx.fillRect(0, 0, sharpFrameW, sharpFrameH);
+		ctx.save();
+		// the bitmap cuts its round caps off at the sheet's edge: same here
+		ctx.beginPath();
+		ctx.rect(0, 0, sharpFrameW, sharpFrameH);
+		ctx.clip();
+		setInkStyle(ctx);
+		for (const layer of sharpLayers) {
+			// a stroke reaches half a pen width beyond its own line
+			const reach = layer.penWidthPx / 2;
+			const x0 = map.x0 - reach;
+			const y0 = map.y0 - reach;
+			const x1 = map.x1 + reach;
+			const y1 = map.y1 + reach;
+			ctx.strokeStyle = layer.color;
+			ctx.lineWidth = layer.penWidthPx;
+			ctx.beginPath();
+			if (layer.polylines) {
+				for (const lines of layer.polylines) tracePolylinesIn(ctx, lines, x0, y0, x1, y1);
+			} else {
+				for (const segments of layer.segments) traceSegmentsIn(ctx, segments, x0, y0, x1, y1);
+			}
+			ctx.stroke();
+		}
+		ctx.restore();
+		sharpDrawn = { view, geo };
+		sharpRide = '';
+		sharpShown = true;
+	};
+
+	// what the last run of the effect below saw, to tell a moved view (wait
+	// for it to rest) from fresh lines or a preview handing back (draw now)
+	let sharpSeenView: InspectView = fitInspectView();
+	let sharpSeenBox = { w: 0, h: 0 };
+
+	$effect(() => {
+		const wanted = sharpWanted;
+		const view: InspectView = { z: inspect.z, x: inspect.x, y: inspect.y };
+		const box = { w: stageBox.w, h: stageBox.h };
+		void hatchVersion;
+		void viewAnimating;
+		untrack(() => {
+			clearTimeout(sharpTimer);
+			const moved = !inspectViewsEqual(view, sharpSeenView);
+			const resized = box.w !== sharpSeenBox.w || box.h !== sharpSeenBox.h;
+			sharpSeenView = view;
+			sharpSeenBox = box;
+			// a resized stage stretches the canvas: what it shows is no use
+			if (!wanted || resized) hideSharp();
+			if (!wanted) return;
+			if (moved || resized) {
+				if (sharpDrawn) sharpRide = rideAlongTransform(sharpDrawn.view, view, sharpDrawn.geo);
+				scheduleSharp();
+			} else {
+				drawSharp();
+			}
+		});
+	});
+
+	// stage resized (window, pane, the mobile address bar): the fit changes
+	// under a zoomed view, so move the view to where it was looking
+	$effect(() => {
+		const stage = stageEl;
+		if (!stage) return;
+		const observer = new ResizeObserver(() => {
+			const geo = stageGeometry();
+			if (geo && inspectGeo && isInspectZoomed(inspect)) {
+				setInspect(refitInspectView(inspect, inspectGeo, geo), geo);
+			}
+			stageBox = { w: stage.clientWidth, h: stage.clientHeight };
+		});
+		observer.observe(stage);
+		return () => observer.disconnect();
+	});
 
 	//***************************************************************
 	// 														PIPELINE
@@ -1126,6 +1533,76 @@
 		}
 	};
 
+	/** the pipeline's ink on a 2D context: translucent, multiplied, round-capped */
+	const setInkStyle = (ctx: CanvasRenderingContext2D) => {
+		ctx.lineCap = 'round';
+		ctx.globalCompositeOperation = 'multiply';
+		ctx.globalAlpha = 0.85; // translucent-ink simulation
+	};
+
+	/** add straight hatch lines to the current path */
+	const traceSegments = (ctx: CanvasRenderingContext2D, segments: HatchSegments) => {
+		for (let k = 0; k < segments.length; k += 4) {
+			ctx.moveTo(segments[k], segments[k + 1]);
+			ctx.lineTo(segments[k + 2], segments[k + 3]);
+		}
+	};
+
+	/** add hand-drawn hatch lines to the current path */
+	const tracePolylines = (ctx: CanvasRenderingContext2D, polylines: HatchPolyline[]) => {
+		for (const line of polylines) {
+			ctx.moveTo(line[0], line[1]);
+			for (let k = 2; k + 1 < line.length; k += 2) ctx.lineTo(line[k], line[k + 1]);
+		}
+	};
+
+	/** traceSegments, minus the lines that stay outside a frame rect */
+	const traceSegmentsIn = (
+		ctx: CanvasRenderingContext2D,
+		segments: HatchSegments,
+		x0: number,
+		y0: number,
+		x1: number,
+		y1: number
+	) => {
+		for (let k = 0; k < segments.length; k += 4) {
+			const ax = segments[k];
+			const ay = segments[k + 1];
+			const bx = segments[k + 2];
+			const by = segments[k + 3];
+			if ((ax < x0 && bx < x0) || (ax > x1 && bx > x1)) continue;
+			if ((ay < y0 && by < y0) || (ay > y1 && by > y1)) continue;
+			ctx.moveTo(ax, ay);
+			ctx.lineTo(bx, by);
+		}
+	};
+
+	/** tracePolylines, minus the lines whose bounding box misses a frame rect */
+	const tracePolylinesIn = (
+		ctx: CanvasRenderingContext2D,
+		polylines: HatchPolyline[],
+		x0: number,
+		y0: number,
+		x1: number,
+		y1: number
+	) => {
+		for (const line of polylines) {
+			let minX = Infinity;
+			let minY = Infinity;
+			let maxX = -Infinity;
+			let maxY = -Infinity;
+			for (let k = 0; k + 1 < line.length; k += 2) {
+				if (line[k] < minX) minX = line[k];
+				if (line[k] > maxX) maxX = line[k];
+				if (line[k + 1] < minY) minY = line[k + 1];
+				if (line[k + 1] > maxY) maxY = line[k + 1];
+			}
+			if (maxX < x0 || minX > x1 || maxY < y0 || minY > y1) continue;
+			ctx.moveTo(line[0], line[1]);
+			for (let k = 2; k + 1 < line.length; k += 2) ctx.lineTo(line[k], line[k + 1]);
+		}
+	};
+
 	// Hand-drawn wobble options in pixel space — null while the effect is off,
 	// so every consumer keeps the untouched straight-line path. Shared by the
 	// interactive hatch pass and the off-screen frame exporter so preview and
@@ -1168,6 +1645,7 @@
 
 	const recomputeSegmentation = async (grid: CellGrid) => {
 		const generation = ++segGeneration;
+		sharpStale = true;
 		status.busy = true;
 		const t0 = performance.now();
 		const results: LayerResult[] = [];
@@ -1232,7 +1710,11 @@
 		const pxPerMm = imgWidth / outputWidthEff;
 		const maskInsetPx = marginPx;
 		const results = layerResults;
-		if (results.length === 0 || !imgWidth || !hatchCanvas) return;
+		if (results.length === 0 || !imgWidth || !hatchCanvas) {
+			// no pass is coming: what the canvas holds is all there is
+			sharpStale = false;
+			return;
+		}
 		recomputeHatching(results, pxPerMm, maskInsetPx);
 	});
 
@@ -1257,18 +1739,19 @@
 		const ctx = canvas?.getContext('2d');
 		if (!canvas || !ctx) return;
 		const t0 = performance.now();
+		sharpStale = true;
 
 		ctx.globalCompositeOperation = 'source-over';
 		ctx.globalAlpha = 1;
 		ctx.clearRect(0, 0, canvas.width, canvas.height);
 		ctx.fillStyle = '#FFFEF7'; // warm paper white
 		ctx.fillRect(0, 0, canvas.width, canvas.height);
-		ctx.lineCap = 'round';
-		ctx.globalCompositeOperation = 'multiply';
-		ctx.globalAlpha = 0.85; // translucent-ink simulation
+		setInkStyle(ctx);
 
 		const wobble = wobbleOptions(pxPerMm);
 		let totalLines = 0;
+		// the same lines, kept for the zoomed stage to redraw
+		const drawn: SharpLayer[] = [];
 
 		for (const layer of layers) {
 			if (!layer.enabled) continue;
@@ -1290,6 +1773,8 @@
 			const maxSpacingPx = Math.max(hatch.spacingMaxMm * pxPerMm, minSpacingPx);
 			const thresholdHigh = Math.max(hatch.thresholdHigh, hatch.thresholdLow);
 
+			const layerSegments: HatchSegments[] = [];
+			const layerPolylines: HatchPolyline[][] = [];
 			ctx.strokeStyle = layer.color;
 			ctx.lineWidth = penWidthPx;
 			ctx.beginPath();
@@ -1323,21 +1808,23 @@
 				}
 				region.hatchSegments = segments;
 				totalLines += segments.length / 4;
+				layerSegments.push(segments);
 				if (wobble) {
 					const polylines = handDrawnPolylines(segments, wobble);
 					region.hatchPolylines = polylines;
-					for (const line of polylines) {
-						ctx.moveTo(line[0], line[1]);
-						for (let k = 2; k + 1 < line.length; k += 2) ctx.lineTo(line[k], line[k + 1]);
-					}
+					layerPolylines.push(polylines);
+					tracePolylines(ctx, polylines);
 				} else {
-					for (let k = 0; k < segments.length; k += 4) {
-						ctx.moveTo(segments[k], segments[k + 1]);
-						ctx.lineTo(segments[k + 2], segments[k + 3]);
-					}
+					traceSegments(ctx, segments);
 				}
 			}
 			ctx.stroke();
+			drawn.push({
+				color: layer.color,
+				penWidthPx,
+				segments: layerSegments,
+				polylines: wobble ? layerPolylines : null
+			});
 			await nextFrame();
 			if (generation !== hatchGeneration) return;
 		}
@@ -1346,6 +1833,13 @@
 		// this render reflects the latest committed view — the parked crop
 		// preview (if any) can hand back to it
 		cropPending = false;
+		sharpLayers = drawn;
+		sharpFrameW = canvas.width;
+		sharpFrameH = canvas.height;
+		sharpStale = false;
+		// written from a plain counter: with no layer to await, this still
+		// runs inside the hatch effect, which must not come to depend on it
+		hatchVersion = ++hatchPasses;
 		status.hatchMs = performance.now() - t0;
 		status.lines = totalLines;
 	};
@@ -2021,27 +2515,15 @@
 		ctx.scale(canvas.width / w, canvas.height / h);
 		ctx.fillStyle = '#FFFEF7'; // warm paper white
 		ctx.fillRect(0, 0, w, h);
-		ctx.lineCap = 'round';
-		ctx.globalCompositeOperation = 'multiply';
-		ctx.globalAlpha = 0.85;
+		setInkStyle(ctx);
 		for (const { layer, penWidthPx, segments, polylines } of exportLayers) {
 			ctx.strokeStyle = layer.color;
 			ctx.lineWidth = penWidthPx;
 			ctx.beginPath();
 			if (polylines) {
-				for (const lineList of polylines) {
-					for (const line of lineList) {
-						ctx.moveTo(line[0], line[1]);
-						for (let k = 2; k + 1 < line.length; k += 2) ctx.lineTo(line[k], line[k + 1]);
-					}
-				}
+				for (const lineList of polylines) tracePolylines(ctx, lineList);
 			} else {
-				for (const segmentList of segments) {
-					for (let k = 0; k < segmentList.length; k += 4) {
-						ctx.moveTo(segmentList[k], segmentList[k + 1]);
-						ctx.lineTo(segmentList[k + 2], segmentList[k + 3]);
-					}
-				}
+				for (const segmentList of segments) traceSegments(ctx, segmentList);
 			}
 			ctx.stroke();
 		}
@@ -2795,6 +3277,9 @@
 			bind:this={stageEl}
 			class="stage"
 			class:drag-active={dragActive}
+			class:inspect={stageMode === 'inspect'}
+			class:reposition={stageMode === 'reposition'}
+			class:zoomed={inspectZoomed}
 			class:panning={gestureEngaged}
 			style={`--stage-aspect: ${imgWidth && imgHeight ? imgHeight / imgWidth : 0.75}`}
 			ondragover={(event) => {
@@ -2829,14 +3314,18 @@
 				bind:this={hatchCanvas}
 				class="render grabbable"
 				class:hidden={!hatchReady || showAdjustPreview || showCropPreview}
+				class:animating={viewAnimating}
+				style:transform={sheetTransform || null}
 				width={imgWidth}
 				height={imgHeight}
-				title={CROP_TIP}
+				title={stageTip}
 			></canvas>
 			<canvas
 				bind:this={adjustCanvas}
 				class="render"
 				class:hidden={!showAdjustPreview || !previewBase}
+				class:animating={viewAnimating}
+				style:transform={sheetTransform || null}
 				width={previewBase?.w ?? 0}
 				height={previewBase?.h ?? 0}
 			></canvas>
@@ -2844,9 +3333,19 @@
 				bind:this={cropCanvas}
 				class="render grabbable"
 				class:hidden={!showCropPreview}
+				class:animating={viewAnimating}
+				style:transform={sheetTransform || null}
 				width={imgWidth}
 				height={imgHeight}
-				title={CROP_TIP}
+				title={stageTip}
+			></canvas>
+			<!-- the zoomed lines at screen resolution, over the scaled bitmap -->
+			<canvas
+				bind:this={sharpCanvas}
+				class="sharp"
+				class:hidden={!sharpShown}
+				style:transform={sharpRide || null}
+				aria-hidden="true"
 			></canvas>
 			{#if !showAdjustPreview && !showCropPreview && !hatchReady}
 				{#if inputImage}
@@ -2854,7 +3353,7 @@
 						class="render placeholder grabbable"
 						src={inputImage}
 						alt="input"
-						title={CROP_TIP}
+						title={stageTip}
 						draggable="false"
 					/>
 				{:else if !videoSrc}
@@ -2913,11 +3412,59 @@
 					</div>
 				</div>
 			{/if}
-			{#if !viewIsDefault}
+			{#if (inputImage || videoSrc) && imgWidth}
+				<!-- what the stage gestures do: icons only, each with its label
+				     as a tooltip (hover, keyboard focus, and right after a switch) -->
+				<div class="stage-modes" role="group" aria-label="canvas mode">
+					{#each ['inspect', 'reposition'] as const as mode (mode)}
+						<button
+							class:active={stageMode === mode}
+							class:reframed={mode === 'reposition' && !viewIsDefault}
+							aria-pressed={stageMode === mode}
+							aria-label={MODE_TIPS[mode]}
+							aria-keyshortcuts="R"
+							onclick={() => setStageMode(mode)}
+							onpointerenter={(event) => {
+								if (event.pointerType === 'mouse') showModeTip(mode);
+							}}
+							onpointerleave={hideModeTip}
+							onfocus={(event) => {
+								if (event.currentTarget.matches(':focus-visible')) showModeTip(mode);
+							}}
+							onblur={hideModeTip}
+						>
+							<svg viewBox="0 0 16 16" aria-hidden="true">
+								{#if mode === 'inspect'}
+									<circle cx="7" cy="7" r="4.5" /><path d="m10.5 10.5 4 4" />
+								{:else}
+									<path
+										d="M8 1.5v13M1.5 8h13M8 1.5 6 3.5M8 1.5l2 2M8 14.5l-2-2M8 14.5l2-2M1.5 8l2-2M1.5 8l2 2M14.5 8l-2-2M14.5 8l-2 2"
+									/>
+								{/if}
+							</svg>
+						</button>
+					{/each}
+					{#if modeTip}
+						<span class="stage-tip" aria-hidden="true">
+							{MODE_TIPS[modeTip]}
+							<kbd>R</kbd>
+						</span>
+					{/if}
+				</div>
+			{/if}
+			{#if stageMode === 'inspect' && inspectZoomed}
+				<button
+					class="view-reset"
+					onclick={fitInspect}
+					title="zoomed in ({inspectBadge}): click to see the whole sheet again (double-clicking the render does the same)"
+				>
+					⛶ fit <span class="view-badge">{inspectBadge}</span>
+				</button>
+			{:else if stageMode === 'reposition' && !viewIsDefault}
 				<button
 					class="view-reset"
 					onclick={resetView}
-					title="the input is reframed ({viewBadge}) — click to go back to the full image (double-clicking the render does the same)"
+					title="the input is reframed ({viewBadge}): click to go back to the full image (double-clicking the render does the same)"
 				>
 					⛶ full image <span class="view-badge">{viewBadge}</span>
 				</button>
@@ -3804,11 +4351,7 @@
 	{/if}
 </div>
 
-<svelte:window
-	onkeydown={(event) => {
-		if (event.key === 'Escape' && orderDialog !== 'closed') closeOrderDialog();
-	}}
-/>
+<svelte:window onkeydown={onWindowKeyDown} />
 
 <style>
 	@font-face {
@@ -3947,8 +4490,9 @@
 		padding: 0.75rem;
 		overflow: hidden;
 		/* keep one-finger page scrolling and drop only double-tap zoom, so a
-		   double-tap can reset the crop; two-finger crop gestures are claimed
-		   in JS (non-passive touchstart) before the browser pinch-zooms */
+		   double-tap reaches the stage (zoom in or out, reset the crop);
+		   two-finger gestures are claimed in JS (non-passive touchstart)
+		   before the browser pinch-zooms */
 		touch-action: manipulation;
 		/* size container so the render surfaces below can contain-fit the
 		   available space (cqw/cqh measure the content box, padding already
@@ -3991,22 +4535,180 @@
 		display: none;
 	}
 
+	/* inspect zoom: every render surface takes the same translate + scale
+	   from its fitted box's corner, and the stage clips what leaves it */
+	.render {
+		transform-origin: 0 0;
+	}
+
+	/* an eased jump (fit, double-click zoom); gestures move it directly */
+	.render.animating {
+		transition: transform 0.18s ease-out;
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.render.animating {
+			transition: none;
+		}
+	}
+
+	/* the zoomed lines redrawn at screen resolution: covers the stage, sits
+	   over the render surfaces and under the chips */
+	.sharp {
+		position: absolute;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		z-index: 1;
+		transform-origin: 0 0;
+		pointer-events: none;
+	}
+
+	.sharp.hidden {
+		display: none;
+	}
+
 	.render.placeholder {
 		border-radius: 0;
 		opacity: 0.9;
 	}
 
-	/* the render is directly manipulable — grab it to reframe the input */
-	.render.grabbable {
+	/* the render is directly manipulable, and the cursor says how: zoom in
+	   on the whole sheet, drag a zoomed one around (anywhere on the stage),
+	   move the input in reposition mode */
+	.stage.inspect .render.grabbable {
+		cursor: zoom-in;
+	}
+
+	.stage.inspect.zoomed,
+	.stage.inspect.zoomed .render.grabbable {
 		cursor: grab;
 	}
 
-	.stage.panning,
-	.stage.panning .render.grabbable {
+	.stage.reposition .render.grabbable {
+		cursor: move;
+	}
+
+	/* spelled out per mode so it outranks the mode cursors above */
+	.stage.inspect.zoomed.panning,
+	.stage.inspect.zoomed.panning .render.grabbable,
+	.stage.reposition.panning,
+	.stage.reposition.panning .render.grabbable {
 		cursor: grabbing;
 	}
 
-	/* shows only while the input is reframed — jump back to the full image */
+	/* inspect | reposition: a pair of icon keys, the mode that is on pressed
+	   in like the page-format toggles */
+	.stage-modes {
+		position: absolute;
+		top: 1rem;
+		left: 1rem;
+		z-index: 2;
+		display: flex;
+		border-radius: 8px;
+		box-shadow: 0 2px 6px rgba(96, 115, 159, 0.15);
+	}
+
+	.stage-modes button {
+		position: relative;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		padding: 0.45rem 0.6rem;
+		border: 1px solid var(--border);
+		background: rgba(255, 255, 255, 0.88);
+		-webkit-backdrop-filter: blur(6px);
+		backdrop-filter: blur(6px);
+		color: var(--ink);
+		cursor: pointer;
+	}
+
+	.stage-modes button:first-of-type {
+		border-radius: 8px 0 0 8px;
+	}
+
+	.stage-modes button:last-of-type {
+		border-left: none;
+		border-radius: 0 8px 8px 0;
+	}
+
+	.stage-modes button:hover {
+		background: var(--muted-light);
+	}
+
+	.stage-modes button.active {
+		background: var(--ink);
+		border-color: var(--ink);
+		color: var(--bg);
+	}
+
+	.stage-modes button.active:hover {
+		background: var(--ink-soft);
+	}
+
+	.stage-modes svg {
+		width: 1rem;
+		height: 1rem;
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 1.4;
+		stroke-linecap: round;
+		stroke-linejoin: round;
+	}
+
+	/* the input is reframed: a dot on the key that leads to the crop */
+	.stage-modes button.reframed::after {
+		content: '';
+		position: absolute;
+		top: 0.22rem;
+		right: 0.22rem;
+		width: 0.32rem;
+		height: 0.32rem;
+		border-radius: 50%;
+		background: var(--muted);
+	}
+
+	.stage-modes button.reframed.active::after {
+		background: var(--bg);
+	}
+
+	/* the icon keys' label: under the pair, left edges aligned */
+	.stage-tip {
+		position: absolute;
+		top: calc(100% + 0.4rem);
+		left: 0;
+		display: flex;
+		align-items: baseline;
+		gap: 0.45rem;
+		width: max-content;
+		max-width: min(22rem, calc(100cqw - 0.5rem));
+		padding: 0.3rem 0.55rem;
+		border-radius: 6px;
+		background: var(--ink);
+		color: var(--bg);
+		font-size: 0.72rem;
+		line-height: 1.35;
+		pointer-events: none;
+		box-shadow: 0 2px 6px rgba(26, 32, 44, 0.25);
+	}
+
+	.stage-tip kbd {
+		padding: 0 0.3rem;
+		border: 1px solid rgba(253, 250, 255, 0.4);
+		border-radius: 3px;
+		font-family: 'mono-light', monospace;
+		font-size: 0.66rem;
+	}
+
+	/* a key hint is no use without keys */
+	@media (hover: none) {
+		.stage-tip kbd {
+			display: none;
+		}
+	}
+
+	/* shows while zoomed in (back to the whole sheet) or, in reposition
+	   mode, while the input is reframed (back to the full image) */
 	.view-reset {
 		position: absolute;
 		top: 1rem;

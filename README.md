@@ -16,7 +16,7 @@ RSTR splits a picture into regions of similar tone and refills each one with par
 
 | #   | Section          | What it does                                                                                                                                                         |
 | --- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | **image**        | Load a picture or video, crop/reposition it right on the render (drag, zoom, rotate) and tune it (brightness, contrast, gamma, saturation, vibrance) before tracing. |
+| 1   | **image**        | Load a picture or video, reposition it on the render (drag, zoom, rotate) and tune it (brightness, contrast, gamma, saturation, vibrance). Zoom in to see the lines. |
 | 2   | **video**        | Frame rate and export window — shown while a video is loaded.                                                                                                        |
 | 3   | **segmentation** | How the image is carved into tonal regions (watershed, posterize, k-means, SLIC).                                                                                    |
 | 4   | **lines**        | Pen width, the ink threshold band (low/high pass), how ink intensity turns into line spacing — and the optional hand-drawn wobble.                                   |
@@ -34,7 +34,7 @@ RSTR splits a picture into regions of similar tone and refills each one with par
 RSTR is a fully client-side image pipeline. An image (or a single video frame) flows through a chain of stages, each one a self-contained function over flat typed arrays:
 
 ```
-image → crop/reposition view (drag · zoom · rotate on the render)
+image → crop/reposition view (drag · zoom · rotate on the render, in reposition mode)
       → optional output format (fixed page frame, margin masked)
       → pixels → cell grid → color adjust → per-layer channel extract
       → segmentation (watershed | posterize | k-means | SLIC)
@@ -71,7 +71,8 @@ The engine (`src/lib/rstr2/`) is pure TypeScript with no framework imports, so i
 
 | File                                                                              | Responsibility                                                                                                                                                                                                                       |
 | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `viewTransform.ts`                                                                | The crop/reposition view: pan/zoom/rotate math behind the stage gestures, applied where source pixels are extracted.                                                                                                                 |
+| `viewTransform.ts`                                                                | The crop/reposition view: pan/zoom/rotate math behind the stage gestures in reposition mode, applied where source pixels are extracted.                                                                                              |
+| `inspectView.ts`                                                                  | The inspect view: zooming into the finished artwork on the stage. Display only, it never reaches the pipeline or an export.                                                                                                          |
 | `outputFormat.ts`                                                                 | Optional fixed output pages: the format catalog (A/B series, US, squares, Axi beds, custom), orientation and the masked-margin math.                                                                                                 |
 | `grid.ts`                                                                         | Downsample the source image to the working cell grid.                                                                                                                                                                                |
 | `imageAdjust.ts`                                                                  | Brightness / contrast / gamma / saturation / vibrance.                                                                                                                                                                               |
@@ -164,14 +165,14 @@ RSTR follows [semantic versioning](https://semver.org), read for a web app: a **
 
 To release:
 
-1. In a PR, rename the changelog's `## Unreleased` section to `## 2.4.0 · YYYY-MM-DD` (with a bold one-line summary under it) and set `"version": "2.4.0"` in `package.json` (`npm version 2.4.0 --no-git-tag-version` also updates the lockfile). Merge it.
+1. In a PR, rename the changelog's `## Unreleased` section to `## 2.4.0 · YYYY-MM-DD` (with a bold one-line summary under it) and set `"version": "2.4.0"` in `package.json` (`npm version 2.4.0 --no-git-tag-version` also updates the lockfile). Drop the roadmap's `live` items, which this release ships. Merge it.
 2. Tag the merge commit and push the tag:
    ```bash
    git fetch origin && git tag -a v2.4.0 -m "RSTR 2.4.0" origin/main && git push origin v2.4.0
    ```
    The **Release** workflow (`.github/workflows/release.yml`) turns the tag into a GitHub release, with that version's changelog section as its notes. A `-beta`/`-rc` suffix makes it a pre-release. To refresh a release's notes after editing the changelog, run the workflow by hand: `gh workflow run release.yml -f tag=v2.4.0`.
 
-Planned work lives in GitHub issues: requests come in through the **Suggest something** issue form, and what's picked up goes on the roadmap in `src/lib/landing/roadmap.ts`.
+Planned work lives in GitHub issues: requests come in through the **Suggest something** issue form, and what's picked up goes on the roadmap in `src/lib/landing/roadmap.ts`. A merged item moves to its `live` stage, shown as "live (pre-release)", until the release that holds it.
 
 ---
 

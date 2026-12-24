@@ -41,6 +41,14 @@ const context = await browser.newContext({ acceptDownloads: true });
   before and after every settings change.
 - Downloads: `Promise.all([page.waitForEvent('download'), page.click(...)])`,
   then `download.saveAs(...)` and inspect the file.
+- The stage has two modes. Inspect (default): wheel/pinch zooms the view
+  (a CSS transform on the `canvas.render` surfaces, read it from
+  `style.transform`), drag pans, double-click zooms in or fits. About 90 ms
+  after the view rests, `canvas.sharp` redraws the lines at screen
+  resolution; it stays hidden at fit. Reposition (the second
+  `.stage-modes` button, or `R`; `Esc` leaves): the same gestures reframe
+  the input and re-run the pipeline. `main.stage` carries the mode as a
+  class (`inspect` / `reposition`, plus `zoomed`).
 - To eyeball a canvas/PNG region, crop it in-page (`drawImage` onto a small
   canvas, `toDataURL()`) and save the base64 — screenshots of the full page
   scale the render down too much.

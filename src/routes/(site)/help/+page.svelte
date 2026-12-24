@@ -189,16 +189,27 @@
 			</dd>
 			<dt>input thumbnail</dt>
 			<dd>Hold it down to peek at the input with the adjustments below applied.</dd>
-			<dt>crop / reposition</dt>
+			<dt>zoom in</dt>
 			<dd>
-				Move the input around right on the render to zoom in on the interesting part. Drag to move
-				it, scroll to zoom on the cursor (a trackpad pinch works too), alt/⌥ + scroll to rotate. On
-				a touch screen, drag, pinch and twist with two fingers, while one finger keeps scrolling the
-				page. While you reframe, the input gets a composition grid and an accent border along its
-				own edge, so you can see where it ends even on a white background. Let go and the lines
+				Look at the lines up close, right on the render. Scroll to zoom on the cursor (a trackpad
+				pinch works too), drag to move around, and double-click to zoom in on a spot. On a touch
+				screen, pinch and drag with two fingers, while one finger keeps scrolling the page. Zooming
+				only changes what you see. Nothing recomputes, the lines are redrawn sharp at the new size,
+				and every export still holds the whole sheet. The zoom stays where it is while you change
+				settings, so you can watch one spot react. Double-click again, or the <em>⛶ fit</em> chip that
+				appears, to see the whole sheet.
+			</dd>
+			<dt>reposition</dt>
+			<dd>
+				To move the input inside the sheet, switch the render to reposition with the arrows button
+				in its top left corner, or press R. Now drag to move the input, scroll to zoom on the cursor
+				and alt/⌥ + scroll to rotate. On a touch screen, drag, pinch and twist with two fingers.
+				While you reframe, the input gets a composition grid and an accent border along its own
+				edge, so you can see where it ends even on a white background. Let go and the lines
 				recompute for the new framing, which carries into every export (a video keeps one framing
 				across all its frames). Double-click the render, or the <em>⛶ full image</em> chip that appears,
-				to get the whole picture back.
+				to get the whole picture back. The magnifier button next to the arrows, R again or Esc takes you
+				back to zooming.
 			</dd>
 			<dt>brightness / contrast</dt>
 			<dd>Brighten or darken the image, and push contrast around mid grey, before segmentation.</dd>
@@ -393,8 +404,8 @@
 				is active), or pick more sizes from the list: A2–A0, B-series, US letter/legal/tabloid,
 				squares, AxiDraw beds and a custom width × height. The render takes the page's shape, the
 				export becomes exactly that page, and the whole image starts fitted inside the margins. From
-				there, crop and reposition it into the sheet with the usual gestures. Named sheets are
-				turned to match the input (flip them with ⇄); a new input starts back at no format.
+				there, reposition it into the sheet (see <em>reposition</em> under image). Named sheets are turned
+				to match the input (flip them with ⇄); a new input starts back at no format.
 			</dd>
 			<dt>margin (mm)</dt>
 			<dd>
