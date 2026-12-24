@@ -165,14 +165,14 @@ RSTR follows [semantic versioning](https://semver.org), read for a web app: a **
 
 To release:
 
-1. In a PR, rename the changelog's `## Unreleased` section to `## 2.4.0 · YYYY-MM-DD` (with a bold one-line summary under it) and set `"version": "2.4.0"` in `package.json` (`npm version 2.4.0 --no-git-tag-version` also updates the lockfile). Merge it.
+1. In a PR, rename the changelog's `## Unreleased` section to `## 2.4.0 · YYYY-MM-DD` (with a bold one-line summary under it) and set `"version": "2.4.0"` in `package.json` (`npm version 2.4.0 --no-git-tag-version` also updates the lockfile). Drop the roadmap's `live` items, which this release ships. Merge it.
 2. Tag the merge commit and push the tag:
    ```bash
    git fetch origin && git tag -a v2.4.0 -m "RSTR 2.4.0" origin/main && git push origin v2.4.0
    ```
    The **Release** workflow (`.github/workflows/release.yml`) turns the tag into a GitHub release, with that version's changelog section as its notes. A `-beta`/`-rc` suffix makes it a pre-release. To refresh a release's notes after editing the changelog, run the workflow by hand: `gh workflow run release.yml -f tag=v2.4.0`.
 
-Planned work lives in GitHub issues: requests come in through the **Suggest something** issue form, and what's picked up goes on the roadmap in `src/lib/landing/roadmap.ts`.
+Planned work lives in GitHub issues: requests come in through the **Suggest something** issue form, and what's picked up goes on the roadmap in `src/lib/landing/roadmap.ts`. A merged item moves to its `live` stage, shown as "live (pre-release)", until the release that holds it.
 
 ---
 

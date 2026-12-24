@@ -1,10 +1,11 @@
 <script lang="ts">
 	// The roadmap: two sheets side by side. The work order on the left lists
-	// what's coming soon, up next and later, each line a GitHub issue people
-	// can vote on. The plot log on the right lists every version that shipped,
-	// read from CHANGELOG.md, each stamped with its version number and linked
-	// to its release notes. On phones the log keeps only the current version
-	// and points to the release notes for the rest. Asking for something goes
+	// what's already live ahead of its release, then what's coming soon, up
+	// next and later, each line a GitHub issue people can vote on. The plot
+	// log on the right lists every version that shipped, read from
+	// CHANGELOG.md, each stamped with its version number and linked to its
+	// release notes. On phones the log keeps only the current version and
+	// points to the release notes for the rest. Asking for something goes
 	// through the "suggest something" issue form.
 	import { reveal } from '$lib/landing/reveal';
 	import {

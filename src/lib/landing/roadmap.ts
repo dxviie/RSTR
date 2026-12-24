@@ -4,12 +4,14 @@
 // Upcoming work is listed here by hand, each item pointing at its GitHub
 // issue: that's where the detail and the discussion live, and a 👍 on the
 // issue is a vote. Keep the titles short and in plain words; they're for
-// people who plot, not for the issue tracker. Move an item to a later stage
-// or drop it once it ships: the shipped list comes from CHANGELOG.md.
+// people who plot, not for the issue tracker. Once an item is merged it is
+// on the site but not in a numbered version yet: move it to 'live'. Drop it
+// in the release that holds it, because the shipped list comes from
+// CHANGELOG.md.
 import changelog from '../../../CHANGELOG.md?raw';
 import { REPO_URL } from '$lib/version';
 
-export type Stage = 'now' | 'next' | 'later';
+export type Stage = 'live' | 'now' | 'next' | 'later';
 
 export interface RoadmapItem {
 	/** a few words, e.g. "pen-plotter presets for the AxiDraw" */
@@ -28,13 +30,14 @@ export interface ShippedVersion {
 }
 
 export const STAGES: { stage: Stage; label: string }[] = [
+	{ stage: 'live', label: 'live (pre-release)' },
 	{ stage: 'now', label: 'coming soon' },
 	{ stage: 'next', label: 'up next' },
 	{ stage: 'later', label: 'later' }
 ];
 
 export const UPCOMING: RoadmapItem[] = [
-	{ title: 'zoom into your artwork on the canvas', issue: 42, stage: 'now' },
+	{ title: 'zoom into your artwork on the canvas', issue: 42, stage: 'live' },
 	{ title: 'background removal, for any subject', issue: 46, stage: 'next' },
 	{ title: 'more fills: cross-hatch, stipple, contours, symbols', issue: 43, stage: 'next' },
 	{ title: 'several pictures in one plot, placed freely', issue: 45, stage: 'later' },
