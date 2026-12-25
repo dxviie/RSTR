@@ -25,39 +25,47 @@
 		ly: number;
 		/** shares its top edge with the outline above, so that edge is drawn once */
 		joined?: boolean;
-		/** the number sits in the bottom corner, off the values at the top */
-		low?: boolean;
+		/**
+		 * the pane's number hangs off this side of the outline, into the empty
+		 * strip between the pane and the render (absent: inside, top right)
+		 */
+		hang?: 'left' | 'right';
 	}
 
 	// Measured from the DOM of the studio in the screenshot's exact state (the
 	// panel groups, the render canvas, the stats box), padded 6px so the lines
 	// clear the controls. Export and stats sit only 7px apart, so they share an
 	// edge. The render's leader runs through the empty strip under the lines.
-	// The numbers sit top right, where the group titles leave room.
+	// A pane's number hangs off the outline's bottom corner, in the strip
+	// between the pane and the render: inside, it would cover the dice in the
+	// section title or a value. The strip's top holds the canvas mode buttons.
 	const PARTS: Part[] = [
 		{
 			n: 1,
 			name: 'image',
 			line: 'tune the photo before tracing',
 			side: 'left',
-			box: [0.42, 5.27, 17.99, 27.1],
-			ly: 18.8
+			box: [0.42, 5.27, 17.99, 27.4],
+			ly: 18.8,
+			hang: 'right'
 		},
 		{
 			n: 2,
 			name: 'segmentation',
 			line: "how it's carved into regions",
 			side: 'left',
-			box: [0.42, 33.81, 17.99, 20.68],
-			ly: 43.5
+			box: [0.42, 34.11, 17.99, 20.98],
+			ly: 43.5,
+			hang: 'right'
 		},
 		{
 			n: 3,
 			name: 'lines',
 			line: 'pen width, spacing and ink',
 			side: 'left',
-			box: [0.42, 55.93, 17.99, 29.32],
-			ly: 67
+			box: [0.42, 56.54, 17.99, 28.39],
+			ly: 67,
+			hang: 'right'
 		},
 		{
 			n: 4,
@@ -73,34 +81,37 @@
 			name: 'presets',
 			line: 'pick a look or save your own',
 			side: 'right',
-			box: [81.6, 5.27, 17.99, 17.74],
-			ly: 12.5
+			box: [81.6, 5.27, 17.99, 13.65],
+			ly: 11,
+			hang: 'left'
 		},
 		{
 			n: 6,
 			name: 'layers',
 			line: 'one pen each, own color and angles',
 			side: 'right',
-			box: [81.6, 24.44, 17.99, 15.64],
-			ly: 32
+			box: [81.6, 20.36, 17.99, 15.95],
+			ly: 28.5,
+			hang: 'left'
 		},
 		{
 			n: 7,
 			name: 'export',
 			line: 'SVG or PNG, any page size',
 			side: 'right',
-			box: [81.6, 41.54, 17.99, 21.69],
-			ly: 51.5
+			box: [81.6, 37.76, 17.99, 21.42],
+			ly: 47,
+			hang: 'left'
 		},
 		{
 			n: 8,
 			name: 'stats',
 			line: 'lines, regions and plot time',
 			side: 'right',
-			box: [81.6, 63.23, 17.99, 12.61],
-			ly: 70.5,
+			box: [81.6, 59.18, 17.99, 12.89],
+			ly: 65.5,
 			joined: true,
-			low: true
+			hang: 'left'
 		}
 	];
 
@@ -161,7 +172,8 @@
 					<span
 						class="box"
 						class:joined={part.joined}
-						class:low={part.low}
+						class:hang-left={part.hang === 'left'}
+						class:hang-right={part.hang === 'right'}
 						class:on={active === part.n}
 						data-n={part.n}
 						style:left="{part.box[0]}%"
@@ -344,9 +356,20 @@
 		color: var(--paper);
 	}
 
-	.box.low .tag {
+	/* outside the outline, flush with its bottom edge and overlapping its side */
+	.box.hang-left .tag,
+	.box.hang-right .tag {
 		top: auto;
 		bottom: -1.5px;
+	}
+
+	.box.hang-left .tag {
+		right: 100%;
+	}
+
+	.box.hang-right .tag {
+		right: auto;
+		left: 100%;
 	}
 
 	.box.on .tag {
