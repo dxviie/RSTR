@@ -12,13 +12,11 @@
 	import InkSwatchPicker from '$lib/components/InkSwatchPicker.svelte';
 	import TallyEmbed, { type EmbedStatus } from '$lib/components/TallyEmbed.svelte';
 	import TopBar from '$lib/components/TopBar.svelte';
-	import { computeCellGrid, type CellGrid } from '$lib/rstr2/grid';
 	import { adjustColors, isNeutralAdjustment } from '$lib/rstr2/imageAdjust';
 	import {
 		CHANNEL_LABELS,
 		createLayer,
 		defaultCmyLayers,
-		extractChannel,
 		parseStoredLayers,
 		type LayerConfig
 	} from '$lib/rstr2/layers';
@@ -70,20 +68,12 @@
 		type ParamSection,
 		type UndoStep
 	} from '$lib/rstr2/sectionDice';
-	import { segmentGrid } from '$lib/rstr2/segmentation';
-	import { buildRegionGeometries } from '$lib/rstr2/regionTools';
-	import {
-		clipSegmentsToRect,
-		hatchPolygon,
-		spacingForInk,
-		type HatchSegments
-	} from '$lib/rstr2/hatchTools';
-	import {
-		handDrawnPolylines,
-		polylinesToSegments,
-		type HandDrawnOptions,
-		type HatchPolyline
-	} from '$lib/rstr2/handDrawn';
+	import { polylinesToSegments } from '$lib/rstr2/handDrawn';
+	import { effectiveHatch, renderFrame } from '$lib/rstr2/pipeline';
+	import { PAPER_COLOR, setInkStyle, strokeLayer, strokeLayerIn } from '$lib/rstr2/draw';
+	import { createFrameReader, drawSourceFrame } from '$lib/rstr2/sourcePixels';
+	import { Picture, plainCopy } from '$lib/studio/picture.svelte';
+	import PicturePipeline from '$lib/studio/PicturePipeline.svelte';
 	import { buildSvgDocument, type ExportLayer } from '$lib/rstr2/svgExport';
 	import {
 		defaultPlotterConfig,
@@ -112,7 +102,6 @@
 		viewMatrix,
 		viewRotationDeg,
 		viewsEqual,
-		type InputView,
 		type Point
 	} from '$lib/rstr2/viewTransform';
 	import {
@@ -164,42 +153,6 @@
 
 	const LAYER_STORAGE_KEY = 'rstr:v2:layers';
 	const SAMPLE_IMAGES = ['/bbrasa-imp.png', '/knest-imp.png'];
-	/** cap on the adjust-preview resolution — display only, keeps sliders fluid */
-	const PREVIEW_MAX_PX = 1024;
-
-	interface RenderRegion {
-		loops: Float64Array[];
-		/** mean channel intensity, 0..1 */
-		ink: number;
-		/** bounding box dimensions in px, drives the per-region hatch angle */
-		boundsW: number;
-		boundsH: number;
-		hatchSegments?: HatchSegments;
-		/** hand-drawn variants of the same lines — only set while wobble is on */
-		hatchPolylines?: HatchPolyline[];
-	}
-
-	interface LayerResult {
-		layerId: string;
-		regions: RenderRegion[];
-	}
-
-	/** one layer's finished lines, as the zoomed stage redraws them */
-	interface SharpLayer {
-		color: string;
-		penWidthPx: number;
-		segments: HatchSegments[];
-		/** the hand-drawn variants, drawn in place of the segments while wobble is on */
-		polylines: HatchPolyline[][] | null;
-	}
-
-	interface PreviewBase {
-		w: number;
-		h: number;
-		r: Float32Array;
-		g: Float32Array;
-		b: Float32Array;
-	}
 
 	// On a fresh session (nothing persisted yet) we open on a random built-in
 	// preset — otherwise a returning session restores exactly what it left.
@@ -225,36 +178,32 @@
 		};
 	};
 
-	/** a plain deep copy — also unwraps $state proxies, which structuredClone refuses */
-	const plainCopy = <T,>(value: T): T => JSON.parse(JSON.stringify(value));
-
 	const initialSettings = loadInitialSettings();
-	// The baseline is where the current look started: the preset or settings
-	// file last applied, or — for a session that never applied one — what it
-	// opened on. The reset button of each section goes back to it.
-	let baseline: Rstr2Settings = $state.raw(storedBaseline ?? plainCopy(initialSettings));
-	const params: Rstr2Params = $state(initialSettings.params);
-	let layers: LayerConfig[] = $state(initialSettings.layers);
+	// The picture on the stage: its source, its crop, its look and what the
+	// pipeline made of it. The names below are how the rest of this file has
+	// always read those values; anything that replaces one of them (rather
+	// than changing something inside it) writes through `pic`.
+	const pic = new Picture('p1', initialSettings, storedBaseline);
+	// where the current look started, see Picture.baseline
+	const baseline = $derived(pic.baseline);
+	const params = $derived(pic.params);
+	const layers = $derived(pic.layers);
 
-	let inputImage = $state('');
+	const inputImage = $derived(pic.inputImage);
 	// filename of the current image source (for export names); '' when none
-	let inputName = $state('');
-	// source natural dimensions — the working frame (imgWidth/imgHeight,
+	const inputName = $derived(pic.inputName);
+	// source natural dimensions: the working frame (imgWidth/imgHeight,
 	// derived below) follows them, reshaped to the page aspect while an
 	// output format is active
-	let srcWidth = $state(0);
-	let srcHeight = $state(0);
-	// Grids hold typed arrays, which Svelte leaves unproxied — plain $state
-	// only tracks the reassignment of these variables, which is what we want.
-	let pixels: Uint8ClampedArray | null = $state(null);
-	let cellGrid: CellGrid | null = $state(null);
-	let adjustedGrid: CellGrid | null = $state(null);
-	let layerResults: LayerResult[] = $state([]);
-	let previewBase: PreviewBase | null = $state(null);
+	const srcWidth = $derived(pic.srcWidth);
+	const srcHeight = $derived(pic.srcHeight);
+	const cellGrid = $derived(pic.cellGrid);
+	const previewBase = $derived(pic.previewBase);
+	const hatchReady = $derived(pic.hatchReady);
+	const status = $derived(pic.status);
 
 	let hatchCanvas: HTMLCanvasElement | undefined = $state();
 	let adjustCanvas: HTMLCanvasElement | undefined = $state();
-	let hatchReady = $state(false);
 
 	let fileInput: HTMLInputElement | undefined = $state();
 	let dragActive = $state(false);
@@ -348,7 +297,7 @@
 	// Crop / reposition of the input inside its frame — drag, zoom and rotate
 	// on the stage. In-memory only and reset with every new source; scrubbing
 	// a video keeps it, so all frames of a sequence share the framing.
-	const view: InputView = $state(identityView());
+	const view = $derived(pic.view);
 	// what the reset chip returns to: the image exactly as loaded — or, on a
 	// page format, the whole image fitted inside the drawable area
 	const defaultView = $derived(
@@ -357,9 +306,6 @@
 			: identityView()
 	);
 	const viewIsDefault = $derived(viewsEqual(view, defaultView));
-	// the current source drawable (image element or the video element), kept
-	// outside $state so gestures and re-extraction can draw it at will
-	let sourceEl: HTMLImageElement | HTMLVideoElement | null = null;
 	let stageEl: HTMLElement | undefined = $state();
 	let cropCanvas: HTMLCanvasElement | undefined = $state();
 	// a crop gesture is in flight right now (pointers down / recent wheel)
@@ -391,14 +337,10 @@
 	let sharpShown = $state(false);
 	// keeps what the sharp canvas shows on the sheet while a gesture moves it
 	let sharpRide = $state('');
-	// counts finished hatch passes: the lines on stage changed
-	let hatchVersion = $state(0);
 	// the stage's own size, so a resize can refit the zoomed view
 	let stageBox = $state({ w: 0, h: 0 });
 	// the label under the mode buttons: the hovered one, or the mode just set
 	let modeTip: StageMode | null = $state(null);
-
-	const status = $state({ busy: false, segMs: 0, hatchMs: 0, regions: 0, lines: 0 });
 
 	const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 
@@ -452,8 +394,8 @@
 		if (!inputImage && !videoSrc && !sampleOffered) {
 			sampleOffered = true;
 			const sample = SAMPLE_IMAGES[Math.floor(Math.random() * SAMPLE_IMAGES.length)];
-			inputImage = sample;
-			inputName = sample;
+			pic.inputImage = sample;
+			pic.inputName = sample;
 		}
 	});
 
@@ -479,8 +421,8 @@
 		reader.onload = () => {
 			// only drop a running video once the image is actually ready
 			closeVideo();
-			inputImage = reader.result as string;
-			inputName = file.name;
+			pic.inputImage = reader.result as string;
+			pic.inputName = file.name;
 		};
 		reader.readAsDataURL(file);
 	};
@@ -497,8 +439,8 @@
 
 	const openVideoFile = (file: File) => {
 		closeVideo();
-		inputImage = '';
-		hatchReady = false;
+		pic.inputImage = '';
+		pic.hatchReady = false;
 		videoName = file.name;
 		videoSrc = URL.createObjectURL(file);
 	};
@@ -510,7 +452,7 @@
 		videoDuration = 0;
 		currentFrame = 0;
 		// the video element unmounts with videoSrc — nothing to draw from
-		if (sourceEl instanceof HTMLVideoElement) sourceEl = null;
+		if (pic.sourceEl instanceof HTMLVideoElement) pic.sourceEl = null;
 		resetViewState();
 	};
 
@@ -606,9 +548,9 @@
 		await seekVideo(el, frameTime(frame, video.fps, videoDuration));
 		// bail if outrun by a newer grab or the video was swapped for an image
 		if (token !== grabToken || !videoSrc || !el.videoWidth) return;
-		sourceEl = el;
-		srcWidth = el.videoWidth;
-		srcHeight = el.videoHeight;
+		pic.sourceEl = el;
+		pic.srcWidth = el.videoWidth;
+		pic.srcHeight = el.videoHeight;
 		extractSourcePixels();
 	};
 
@@ -756,7 +698,7 @@
 	};
 
 	const reframeToFormat = () => {
-		if (!sourceEl || !srcWidth) return;
+		if (!pic.sourceEl || !srcWidth) return;
 		// the frame changes shape, so a zoomed view has nothing to hold on to
 		Object.assign(inspect, fitInspectView());
 		// the canvases must take the new frame size before anything draws
@@ -775,8 +717,8 @@
 	const fmtMm = (value: number): string =>
 		Number.isInteger(value) ? String(value) : value.toFixed(1);
 
-	// reused pixel-extraction canvas — the source drawn into its frame
-	let frameCanvas: HTMLCanvasElement | null = null;
+	// reused pixel-extraction canvas: the source drawn into its frame
+	const readFrame = createFrameReader();
 
 	/**
 	 * (Re)read the working pixels: the source drawn into its frame through
@@ -785,30 +727,20 @@
 	 * crop gesture funnel through.
 	 */
 	const extractSourcePixels = () => {
-		const src = sourceEl;
+		const src = pic.sourceEl;
 		const w = imgWidth;
 		const h = imgHeight;
 		if (!src || !w || !h) return;
-		frameCanvas ??= document.createElement('canvas');
-		if (frameCanvas.width !== w) frameCanvas.width = w;
-		if (frameCanvas.height !== h) frameCanvas.height = h;
-		const ctx = frameCanvas.getContext('2d', { willReadFrequently: true });
-		if (!ctx) return;
-		ctx.setTransform(1, 0, 0, 1, 0, 0);
-		ctx.fillStyle = '#fff';
-		ctx.fillRect(0, 0, w, h);
-		const m = viewMatrix(view, w, h);
-		ctx.setTransform(m.a, m.b, m.c, m.d, m.e, m.f);
-		ctx.drawImage(src, 0, 0, srcWidth, srcHeight);
-		ctx.setTransform(1, 0, 0, 1, 0, 0);
-		pixels = ctx.getImageData(0, 0, w, h).data;
-		previewBase = buildPreviewBase(frameCanvas, w, h);
+		const frame = readFrame(src, srcWidth, srcHeight, view, w, h);
+		if (!frame) return;
+		pic.pixels = frame.pixels;
+		pic.previewBase = frame.previewBase;
 	};
 
 	/** live view of the reframed source on the stage while a gesture runs */
 	const drawCropPreview = (withGrid: boolean) => {
 		const canvas = cropCanvas;
-		const src = sourceEl;
+		const src = pic.sourceEl;
 		if (!canvas || !src || !imgWidth || !canvas.width) return;
 		const ctx = canvas.getContext('2d');
 		if (!ctx) return;
@@ -984,7 +916,7 @@
 	};
 
 	const setStageMode = (mode: StageMode) => {
-		if (!sourceEl) return;
+		if (!pic.sourceEl) return;
 		// the icon buttons carry no text, so say what was just switched on
 		showModeTip(mode, MODE_TIP_MS);
 		if (mode === stageMode) return;
@@ -1019,7 +951,7 @@
 			if (event.key === 'Escape') closeOrderDialog();
 			return;
 		}
-		if (!sourceEl) return;
+		if (!pic.sourceEl) return;
 		if (event.key === 'Escape') {
 			if (stageMode === 'reposition') setStageMode('inspect');
 			return;
@@ -1038,7 +970,7 @@
 	};
 
 	const onStagePointerDown = (event: PointerEvent) => {
-		if (!sourceEl || !imgWidth || !gestureTarget(event)) return;
+		if (!pic.sourceEl || !imgWidth || !gestureTarget(event)) return;
 		if (event.pointerType === 'mouse' && event.button !== 0) return;
 		(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
 		activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
@@ -1136,7 +1068,7 @@
 	};
 
 	const onStageDblClick = (event: MouseEvent) => {
-		if (!sourceEl || !gestureTarget(event)) return;
+		if (!pic.sourceEl || !gestureTarget(event)) return;
 		if (stageMode === 'reposition') {
 			if (viewIsDefault) return;
 			event.preventDefault();
@@ -1155,7 +1087,7 @@
 	};
 
 	const onStageWheel = (event: WheelEvent) => {
-		if (!sourceEl || !imgWidth || !gestureTarget(event)) return;
+		if (!pic.sourceEl || !imgWidth || !gestureTarget(event)) return;
 		const pinch = event.ctrlKey || event.metaKey;
 		// ⌥ + wheel turns the input, which only reposition does
 		const rotate = stageMode === 'reposition' && event.altKey && !pinch;
@@ -1216,7 +1148,7 @@
 		const stage = stageEl;
 		if (!stage) return;
 		const onTouch = (event: TouchEvent) => {
-			if (event.touches.length >= 2 && sourceEl && gestureTarget(event)) event.preventDefault();
+			if (event.touches.length >= 2 && pic.sourceEl && gestureTarget(event)) event.preventDefault();
 		};
 		let lastScale = 1;
 		let lastRotation = 0;
@@ -1224,12 +1156,12 @@
 			event.preventDefault();
 			lastScale = 1;
 			lastRotation = 0;
-			if (!sourceEl || activePointers.size > 0 || !gestureTarget(event)) return;
+			if (!pic.sourceEl || activePointers.size > 0 || !gestureTarget(event)) return;
 			if (stageMode === 'reposition') engageCrop();
 		};
 		const onGestureChange = (event: Event) => {
 			event.preventDefault();
-			if (!sourceEl || !imgWidth || activePointers.size > 0 || !gestureTarget(event)) return;
+			if (!pic.sourceEl || !imgWidth || activePointers.size > 0 || !gestureTarget(event)) return;
 			const g = event as SafariGestureEvent;
 			const k = g.scale / lastScale;
 			const dphi = ((g.rotation - lastRotation) * Math.PI) / 180;
@@ -1292,18 +1224,12 @@
 
 	// Zooming scales the hatch canvas with a CSS transform, which follows a
 	// gesture for free but blurs. Once the view rests, the lines in view are
-	// redrawn from the segments the last hatch pass left behind, at screen
-	// resolution, on a canvas that covers the stage. Until the next redraw
-	// that canvas rides along with the gesture under a matching transform.
-	// Segmentation and hatching never re-run for this, and the hatch canvas
-	// itself is never touched: the PNG export reads it as before.
+	// redrawn from the lines the last hatch pass left on the picture, at
+	// screen resolution, on a canvas that covers the stage. Until the next
+	// redraw that canvas rides along with the gesture under a matching
+	// transform. Segmentation and hatching never re-run for this, and the
+	// hatch canvas itself is never touched: the PNG export reads it as before.
 
-	let sharpLayers: SharpLayer[] = [];
-	let sharpFrameW = 0; // the frame the lines were hatched for
-	let sharpFrameH = 0;
-	// a re-render is under way: sharpLayers still holds the lines before it
-	let sharpStale = false;
-	let hatchPasses = 0;
 	// what the sharp canvas shows right now
 	let sharpDrawn: { view: InspectView; geo: StageGeometry } | null = null;
 	let sharpTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1332,7 +1258,7 @@
 		const geo = sharpWanted ? stageGeometry() : null;
 		// lines from before a re-render stay up if they already were, but are
 		// not brought back over the render in progress
-		if (!canvas || !geo || !sharpFrameW || (sharpStale && !sharpShown)) {
+		if (!canvas || !geo || !pic.linesW || (pic.stale && !sharpShown)) {
 			hideSharp();
 			return;
 		}
@@ -1342,7 +1268,7 @@
 			Math.sqrt(SHARP_MAX_PX / (geo.vw * geo.vh))
 		);
 		const view: InspectView = { z: inspect.z, x: inspect.x, y: inspect.y };
-		const map = sharpMapping(view, geo, sharpFrameW, dpr);
+		const map = sharpMapping(view, geo, pic.linesW, dpr);
 		// the bitmap still has a pixel or more for every screen pixel: a
 		// redraw could not add detail
 		if (map.scale <= 1) {
@@ -1361,30 +1287,18 @@
 		ctx.clearRect(0, 0, w, h);
 		// from here on the context draws in frame px, like the pipeline
 		ctx.setTransform(map.scale, 0, 0, map.scale, map.tx, map.ty);
-		ctx.fillStyle = '#FFFEF7'; // warm paper white
-		ctx.fillRect(0, 0, sharpFrameW, sharpFrameH);
+		ctx.fillStyle = PAPER_COLOR;
+		ctx.fillRect(0, 0, pic.linesW, pic.linesH);
 		ctx.save();
 		// the bitmap cuts its round caps off at the sheet's edge: same here
 		ctx.beginPath();
-		ctx.rect(0, 0, sharpFrameW, sharpFrameH);
+		ctx.rect(0, 0, pic.linesW, pic.linesH);
 		ctx.clip();
 		setInkStyle(ctx);
-		for (const layer of sharpLayers) {
+		for (const layer of pic.lines) {
 			// a stroke reaches half a pen width beyond its own line
 			const reach = layer.penWidthPx / 2;
-			const x0 = map.x0 - reach;
-			const y0 = map.y0 - reach;
-			const x1 = map.x1 + reach;
-			const y1 = map.y1 + reach;
-			ctx.strokeStyle = layer.color;
-			ctx.lineWidth = layer.penWidthPx;
-			ctx.beginPath();
-			if (layer.polylines) {
-				for (const lines of layer.polylines) tracePolylinesIn(ctx, lines, x0, y0, x1, y1);
-			} else {
-				for (const segments of layer.segments) traceSegmentsIn(ctx, segments, x0, y0, x1, y1);
-			}
-			ctx.stroke();
+			strokeLayerIn(ctx, layer, map.x0 - reach, map.y0 - reach, map.x1 + reach, map.y1 + reach);
 		}
 		ctx.restore();
 		sharpDrawn = { view, geo };
@@ -1401,7 +1315,7 @@
 		const wanted = sharpWanted;
 		const view: InspectView = { z: inspect.z, x: inspect.x, y: inspect.y };
 		const box = { w: stageBox.w, h: stageBox.h };
-		void hatchVersion;
+		void pic.hatchVersion;
 		void viewAnimating;
 		untrack(() => {
 			clearTimeout(sharpTimer);
@@ -1445,46 +1359,19 @@
 	$effect(() => {
 		const src = inputImage;
 		if (!src || typeof window === 'undefined') return;
-		hatchReady = false;
+		pic.hatchReady = false;
 		const img = new Image();
 		img.onload = () => {
 			// a newer source (another image, or a video frame) won the race
 			if (inputImage !== src) return;
 			resetViewState();
-			sourceEl = img;
-			srcWidth = img.width;
-			srcHeight = img.height;
+			pic.sourceEl = img;
+			pic.srcWidth = img.width;
+			pic.srcHeight = img.height;
 			extractSourcePixels();
 		};
 		img.src = src;
 	});
-
-	const buildPreviewBase = (
-		source: HTMLImageElement | HTMLCanvasElement,
-		width: number,
-		height: number
-	): PreviewBase | null => {
-		const scale = Math.min(1, PREVIEW_MAX_PX / Math.max(width, height));
-		const w = Math.max(1, Math.round(width * scale));
-		const h = Math.max(1, Math.round(height * scale));
-		const canvas = document.createElement('canvas');
-		canvas.width = w;
-		canvas.height = h;
-		const ctx = canvas.getContext('2d');
-		if (!ctx) return null;
-		ctx.drawImage(source, 0, 0, w, h);
-		const data = ctx.getImageData(0, 0, w, h).data;
-		const n = w * h;
-		const r = new Float32Array(n);
-		const g = new Float32Array(n);
-		const b = new Float32Array(n);
-		for (let i = 0, p = 0; i < n; i++, p += 4) {
-			r[i] = data[p] / 255;
-			g[i] = data[p + 1] / 255;
-			b[i] = data[p + 2] / 255;
-		}
-		return { w, h, r, g, b };
-	};
 
 	// 1b. adjust preview: draw the adjusted source while sliders are active
 	// or the input thumb is held down
@@ -1515,378 +1402,35 @@
 		ctx.putImageData(imageData, 0, 0);
 	});
 
-	// 2. pixels + resolution -> cell grid (single pass over the pixel buffer)
+	// 2-4. cell grid, color adjust, segmentation and hatching run per picture,
+	// in the PicturePipeline component at the top of the markup
+
+	// 5. the picture's lines -> the visible canvas. A hatch pass hands its
+	// layers over one at a time; every arrival redraws the sheet from bare
+	// paper, so the render fills up layer by layer and ends complete.
 	$effect(() => {
-		const px = pixels;
-		const resolution = params.resolution;
-		if (!px || !imgWidth || !imgHeight || !resolution) return;
-		cellGrid = computeCellGrid(px, imgWidth, imgHeight, resolution);
-	});
-
-	// 2b. cell grid + adjustments -> adjusted grid (cheap, O(cells))
-	$effect(() => {
-		const grid = cellGrid;
-		const adjustments = {
-			brightness: params.brightness,
-			contrast: params.contrast,
-			gamma: params.imageGamma,
-			saturation: params.saturation,
-			vibrance: params.vibrance
-		};
-		if (!grid) {
-			adjustedGrid = null;
-			return;
-		}
-		if (isNeutralAdjustment(adjustments)) {
-			adjustedGrid = grid;
-			return;
-		}
-		const { r, g, b } = adjustColors(grid.r, grid.g, grid.b, adjustments);
-		adjustedGrid = { ...grid, r, g, b };
-	});
-
-	// Per-layer dependency reads for the segmentation and hatch effects. These
-	// MUST be called directly inside the effect body: routing the reads
-	// through a $derived key string doesn't re-trigger the effects on deep
-	// per-layer mutations in the pinned Svelte 5 prerelease. The field lists
-	// stay deliberately narrow — segmentation only cares about channel/enabled
-	// (mapping tweaks must not retrigger the watershed), hatching about
-	// everything that shapes or colors the lines. The one exception: a
-	// pen-matched ('ink') layer extracts FROM its color, so there color is a
-	// segmentation input too, not just a stroke style.
-	const trackSegLayerDeps = () => {
-		for (const layer of layers) {
-			void layer.channel;
-			void layer.enabled;
-			if (layer.channel === 'ink') void layer.color;
-		}
-	};
-	const trackHatchLayerDeps = () => {
-		for (const layer of layers) {
-			void layer.enabled;
-			void layer.angleMin;
-			void layer.angleMax;
-			void layer.penWidthMm;
-			void layer.spacingMinMm;
-			void layer.spacingMaxMm;
-			void layer.thresholdLow;
-			void layer.thresholdHigh;
-			void layer.inkGamma;
-			void layer.inkBoost;
-			void layer.color;
-		}
-	};
-
-	/** the pipeline's ink on a 2D context: translucent, multiplied, round-capped */
-	const setInkStyle = (ctx: CanvasRenderingContext2D) => {
-		ctx.lineCap = 'round';
-		ctx.globalCompositeOperation = 'multiply';
-		ctx.globalAlpha = 0.85; // translucent-ink simulation
-	};
-
-	/** add straight hatch lines to the current path */
-	const traceSegments = (ctx: CanvasRenderingContext2D, segments: HatchSegments) => {
-		for (let k = 0; k < segments.length; k += 4) {
-			ctx.moveTo(segments[k], segments[k + 1]);
-			ctx.lineTo(segments[k + 2], segments[k + 3]);
-		}
-	};
-
-	/** add hand-drawn hatch lines to the current path */
-	const tracePolylines = (ctx: CanvasRenderingContext2D, polylines: HatchPolyline[]) => {
-		for (const line of polylines) {
-			ctx.moveTo(line[0], line[1]);
-			for (let k = 2; k + 1 < line.length; k += 2) ctx.lineTo(line[k], line[k + 1]);
-		}
-	};
-
-	/** traceSegments, minus the lines that stay outside a frame rect */
-	const traceSegmentsIn = (
-		ctx: CanvasRenderingContext2D,
-		segments: HatchSegments,
-		x0: number,
-		y0: number,
-		x1: number,
-		y1: number
-	) => {
-		for (let k = 0; k < segments.length; k += 4) {
-			const ax = segments[k];
-			const ay = segments[k + 1];
-			const bx = segments[k + 2];
-			const by = segments[k + 3];
-			if ((ax < x0 && bx < x0) || (ax > x1 && bx > x1)) continue;
-			if ((ay < y0 && by < y0) || (ay > y1 && by > y1)) continue;
-			ctx.moveTo(ax, ay);
-			ctx.lineTo(bx, by);
-		}
-	};
-
-	/** tracePolylines, minus the lines whose bounding box misses a frame rect */
-	const tracePolylinesIn = (
-		ctx: CanvasRenderingContext2D,
-		polylines: HatchPolyline[],
-		x0: number,
-		y0: number,
-		x1: number,
-		y1: number
-	) => {
-		for (const line of polylines) {
-			let minX = Infinity;
-			let minY = Infinity;
-			let maxX = -Infinity;
-			let maxY = -Infinity;
-			for (let k = 0; k + 1 < line.length; k += 2) {
-				if (line[k] < minX) minX = line[k];
-				if (line[k] > maxX) maxX = line[k];
-				if (line[k + 1] < minY) minY = line[k + 1];
-				if (line[k + 1] > maxY) maxY = line[k + 1];
-			}
-			if (maxX < x0 || minX > x1 || maxY < y0 || minY > y1) continue;
-			ctx.moveTo(line[0], line[1]);
-			for (let k = 2; k + 1 < line.length; k += 2) ctx.lineTo(line[k], line[k + 1]);
-		}
-	};
-
-	// Hand-drawn wobble options in pixel space — null while the effect is off,
-	// so every consumer keeps the untouched straight-line path. Shared by the
-	// interactive hatch pass and the off-screen frame exporter so preview and
-	// export wobble identically.
-	const wobbleOptions = (pxPerMm: number): HandDrawnOptions | null =>
-		params.handDrawn
-			? {
-					amplitudePx: params.wobbleAmplitudeMm * pxPerMm,
-					wavelengthPx: params.wobbleWavelengthMm * pxPerMm,
-					seed: params.wobbleSeed
-				}
-			: null;
-
-	// Per-layer overrides fall back to the global parameters
-	const effectiveHatch = (layer: LayerConfig) => ({
-		penWidthMm: layer.penWidthMm ?? params.penWidthMm,
-		spacingMinMm: layer.spacingMinMm ?? params.spacingMinMm,
-		spacingMaxMm: layer.spacingMaxMm ?? params.spacingMaxMm,
-		thresholdLow: layer.thresholdLow ?? params.hatchThresholdLow,
-		thresholdHigh: layer.thresholdHigh ?? params.hatchThresholdHigh,
-		gamma: layer.inkGamma ?? params.hatchGamma,
-		inkBoost: layer.inkBoost ?? params.inkBoost
-	});
-
-	// 3. adjusted grid + layers -> segmentation per layer
-	let segGeneration = 0;
-	$effect(() => {
-		// reactive dependencies
-		trackSegLayerDeps();
-		void params.algorithm;
-		void params.tolerance;
-		void params.smoothing;
-		void params.minRegionSize;
-		void params.slicCellSize;
-		void params.slicCompactness;
-		const grid = adjustedGrid;
-		if (!grid) return;
-		recomputeSegmentation(grid);
-	});
-
-	const recomputeSegmentation = async (grid: CellGrid) => {
-		const generation = ++segGeneration;
-		sharpStale = true;
-		status.busy = true;
-		const t0 = performance.now();
-		const results: LayerResult[] = [];
-		let totalRegions = 0;
-
-		for (const layer of layers) {
-			if (!layer.enabled) continue;
-			const values = extractChannel(grid.r, grid.g, grid.b, layer.channel, layer.color);
-			const seg = segmentGrid(values, grid.cols, grid.rows, {
-				algorithm: params.algorithm,
-				tolerance: params.tolerance,
-				smoothing: params.smoothing,
-				minRegionSize: params.minRegionSize,
-				slicCellSize: params.slicCellSize,
-				slicCompactness: params.slicCompactness
-			});
-			const geometries = buildRegionGeometries(
-				seg.labels,
-				seg.regionCount,
-				grid.cols,
-				grid.rows,
-				grid.cellW,
-				grid.cellH
-			);
-			results.push({
-				layerId: layer.id,
-				regions: geometries.map((geometry) => ({
-					loops: geometry.loops,
-					ink: seg.regionMean[geometry.id],
-					boundsW: geometry.maxX - geometry.minX,
-					boundsH: geometry.maxY - geometry.minY
-				}))
-			});
-			totalRegions += seg.regionCount;
-			// yield between layers so the UI stays responsive; bail if stale
-			await nextFrame();
-			if (generation !== segGeneration) return;
-		}
-
-		layerResults = results;
-		status.segMs = performance.now() - t0;
-		status.regions = totalRegions;
-		status.busy = false;
-	};
-
-	// 4. segmentation + mapping config -> hatch lines on the visible canvas
-	let hatchGeneration = 0;
-	$effect(() => {
-		trackHatchLayerDeps();
-		void params.penWidthMm;
-		void params.spacingMinMm;
-		void params.spacingMaxMm;
-		void params.hatchThresholdLow;
-		void params.hatchThresholdHigh;
-		void params.hatchGamma;
-		void params.inkBoost;
-		void params.handDrawn;
-		void params.wobbleAmplitudeMm;
-		void params.wobbleWavelengthMm;
-		void params.wobbleSeed;
-		// real reads — deriveds only register as dependencies when used
-		const pxPerMm = imgWidth / outputWidthEff;
-		const maskInsetPx = marginPx;
-		const results = layerResults;
-		if (results.length === 0 || !imgWidth || !hatchCanvas) {
-			// no pass is coming: what the canvas holds is all there is
-			sharpStale = false;
-			return;
-		}
-		recomputeHatching(results, pxPerMm, maskInsetPx);
-	});
-
-	// Pick a hatch angle within the layer's range based on the region's own
-	// shape (bbox diagonal): wide regions and tall regions get different
-	// directions within the same layer.
-	const angleForRegion = (
-		layer: LayerConfig,
-		region: Pick<RenderRegion, 'boundsW' | 'boundsH'>
-	): number => {
-		const base = Math.atan2(region.boundsH, region.boundsW) * (180 / Math.PI); // 0..90
-		return layer.angleMin + (base / 90) * (layer.angleMax - layer.angleMin);
-	};
-
-	const recomputeHatching = async (
-		results: LayerResult[],
-		pxPerMm: number,
-		maskInsetPx: number
-	) => {
-		const generation = ++hatchGeneration;
 		const canvas = hatchCanvas;
+		const lines = pic.lines;
+		// real reads: a reshaped frame clears the canvas, so draw again
+		const w = imgWidth;
+		const h = imgHeight;
 		const ctx = canvas?.getContext('2d');
-		if (!canvas || !ctx) return;
-		const t0 = performance.now();
-		sharpStale = true;
-
+		if (!canvas || !ctx || !w || !h) return;
 		ctx.globalCompositeOperation = 'source-over';
 		ctx.globalAlpha = 1;
 		ctx.clearRect(0, 0, canvas.width, canvas.height);
-		ctx.fillStyle = '#FFFEF7'; // warm paper white
+		ctx.fillStyle = PAPER_COLOR;
 		ctx.fillRect(0, 0, canvas.width, canvas.height);
 		setInkStyle(ctx);
+		for (const layer of lines) strokeLayer(ctx, layer);
+	});
 
-		const wobble = wobbleOptions(pxPerMm);
-		let totalLines = 0;
-		// the same lines, kept for the zoomed stage to redraw
-		const drawn: SharpLayer[] = [];
-
-		for (const layer of layers) {
-			if (!layer.enabled) continue;
-			const result = results.find((res) => res.layerId === layer.id);
-			if (!result) continue;
-
-			const hatch = effectiveHatch(layer);
-			// 'coverage' recreates the true tone: inked fraction matches the
-			// perceptually weighted channel value
-			const spacingOptions = {
-				curve: 'coverage' as const,
-				gamma: hatch.gamma,
-				inkBoost: hatch.inkBoost
-			};
-			const penWidthPx = hatch.penWidthMm * pxPerMm;
-			// Nominal spacing bounds: a minimum below the pen width is allowed
-			// and produces overlapping lines on purpose.
-			const minSpacingPx = Math.max(hatch.spacingMinMm * pxPerMm, 0.1);
-			const maxSpacingPx = Math.max(hatch.spacingMaxMm * pxPerMm, minSpacingPx);
-			const thresholdHigh = Math.max(hatch.thresholdHigh, hatch.thresholdLow);
-
-			const layerSegments: HatchSegments[] = [];
-			const layerPolylines: HatchPolyline[][] = [];
-			ctx.strokeStyle = layer.color;
-			ctx.lineWidth = penWidthPx;
-			ctx.beginPath();
-			for (const region of result.regions) {
-				region.hatchSegments = undefined;
-				region.hatchPolylines = undefined;
-				if (region.ink < hatch.thresholdLow || region.ink > thresholdHigh) continue;
-				const spacing = spacingForInk(
-					region.ink,
-					penWidthPx,
-					minSpacingPx,
-					maxSpacingPx,
-					spacingOptions
-				);
-				let segments = hatchPolygon(
-					region.loops,
-					angleForRegion(layer, region),
-					spacing,
-					penWidthPx
-				);
-				// an active page format masks its margin: no ink beyond the
-				// drawable area, exactly
-				if (maskInsetPx > 0) {
-					segments = clipSegmentsToRect(
-						segments,
-						maskInsetPx,
-						maskInsetPx,
-						canvas.width - maskInsetPx,
-						canvas.height - maskInsetPx
-					);
-				}
-				region.hatchSegments = segments;
-				totalLines += segments.length / 4;
-				layerSegments.push(segments);
-				if (wobble) {
-					const polylines = handDrawnPolylines(segments, wobble);
-					region.hatchPolylines = polylines;
-					layerPolylines.push(polylines);
-					tracePolylines(ctx, polylines);
-				} else {
-					traceSegments(ctx, segments);
-				}
-			}
-			ctx.stroke();
-			drawn.push({
-				color: layer.color,
-				penWidthPx,
-				segments: layerSegments,
-				polylines: wobble ? layerPolylines : null
-			});
-			await nextFrame();
-			if (generation !== hatchGeneration) return;
-		}
-
-		hatchReady = true;
-		// this render reflects the latest committed view — the parked crop
-		// preview (if any) can hand back to it
+	// a finished hatch pass reflects the latest committed view: the parked
+	// crop preview (if any) can hand back to the render
+	$effect(() => {
+		void pic.hatchVersion;
 		cropPending = false;
-		sharpLayers = drawn;
-		sharpFrameW = canvas.width;
-		sharpFrameH = canvas.height;
-		sharpStale = false;
-		// written from a plain counter: with no layer to await, this still
-		// runs inside the hatch effect, which must not come to depend on it
-		hatchVersion = ++hatchPasses;
-		status.hatchMs = performance.now() - t0;
-		status.lines = totalLines;
-	};
+	});
 
 	//***************************************************************
 	// 														PLOT TIME
@@ -1928,15 +1472,12 @@
 		const perLayer = layers
 			.filter((layer) => layer.enabled)
 			.map((layer) => {
-				const result = layerResults.find((res) => res.layerId === layer.id);
-				// wobbled lines are estimated on their real polyline geometry —
+				const hatched = pic.lines.find((entry) => entry.layerId === layer.id);
+				// wobbled lines are estimated on their real polyline geometry:
 				// longer path, more corners, honest plot time
-				const segmentLists =
-					result?.regions.map((region) =>
-						region.hatchPolylines
-							? polylinesToSegments(region.hatchPolylines)
-							: (region.hatchSegments ?? [])
-					) ?? [];
+				const segmentLists = hatched
+					? (hatched.polylines?.map(polylinesToSegments) ?? hatched.segments)
+					: [];
 				return {
 					name: layer.name,
 					seconds: estimateLayerPlotTime(segmentLists, pxPerMm, config).seconds
@@ -1970,7 +1511,7 @@
 	};
 
 	const removeLayer = (id: string) => {
-		layers = layers.filter((layer) => layer.id !== id);
+		pic.layers = layers.filter((layer) => layer.id !== id);
 		markSettingsEdited();
 	};
 
@@ -2044,7 +1585,7 @@
 		clone.params.outputWidthMm = params.outputWidthMm;
 		clone.params.fitMarginMm = params.fitMarginMm;
 		Object.assign(params, clone.params);
-		layers = clone.layers;
+		pic.layers = clone.layers;
 	};
 
 	/**
@@ -2053,7 +1594,7 @@
 	 */
 	const applyLook = (settings: Rstr2Settings) => {
 		applySettings(settings);
-		baseline = plainCopy(settings);
+		pic.baseline = plainCopy(settings);
 	};
 
 	//***************************************************************
@@ -2073,8 +1614,8 @@
 		openFile([handedOver]);
 	} else if (example) {
 		sampleOffered = true;
-		inputImage = example.src;
-		inputName = example.name;
+		pic.inputImage = example.src;
+		pic.inputName = example.name;
 		applyLook(example.settings);
 		selectedPreset = '';
 	}
@@ -2178,7 +1719,7 @@
 	/** replace the layer stack in one step that undo can take back */
 	const changeLayers = (next: LayerConfig[]) => {
 		const before = plainCopy(layers);
-		layers = plainCopy(next);
+		pic.layers = plainCopy(next);
 		layerUndo = pushUndo(layerUndo, before, plainCopy(next));
 		markSettingsEdited();
 	};
@@ -2200,7 +1741,7 @@
 		if (section === 'layers') {
 			const target = undoTarget(layerUndo, layers);
 			if (!target) return;
-			layers = plainCopy(target);
+			pic.layers = plainCopy(target);
 			layerUndo = layerUndo.slice(0, -1);
 		} else {
 			const target = undoTarget(paramUndo[section], sectionValues(params, section));
@@ -2289,7 +1830,7 @@
 		if (index >= 0) userPresets[index] = preset;
 		else userPresets.push(preset);
 		// the look is this preset now, so that is what reset goes back to
-		baseline = plainCopy(preset.settings);
+		pic.baseline = plainCopy(preset.settings);
 		selectedPreset = name;
 		presetName = '';
 		markSettingsEdited();
@@ -2356,15 +1897,13 @@
 		const pxPerMm = imgWidth / outputWidthEff;
 		const exportLayers = layers
 			.filter((layer) => layer.enabled)
-			.map((layer) => {
-				const result = layerResults.find((res) => res.layerId === layer.id);
+			.map((layer): ExportLayer => {
+				const hatched = pic.lines.find((entry) => entry.layerId === layer.id);
 				return {
 					layer,
-					penWidthPx: effectiveHatch(layer).penWidthMm * pxPerMm,
-					segments: result?.regions.map((region) => region.hatchSegments ?? []) ?? [],
-					polylines: params.handDrawn
-						? (result?.regions.map((region) => region.hatchPolylines ?? []) ?? [])
-						: undefined
+					penWidthPx: effectiveHatch(layer, params).penWidthMm * pxPerMm,
+					segments: hatched?.segments ?? [],
+					polylines: params.handDrawn ? (hatched?.polylines ?? []) : undefined
 				};
 			});
 		return buildSvgDocument(
@@ -2617,92 +2156,6 @@
 
 	const rasterExt = $derived(video.rasterFormat === 'jpeg' ? 'jpg' : video.rasterFormat);
 
-	/**
-	 * Run one frame through the full pipeline off-screen: grid -> adjust ->
-	 * per-layer segmentation -> hatching. Same math as the interactive
-	 * effects, but synchronous and without touching any reactive state.
-	 */
-	const computeExportLayers = (px: Uint8ClampedArray, w: number, h: number): ExportLayer[] => {
-		const adjustments = {
-			brightness: params.brightness,
-			contrast: params.contrast,
-			gamma: params.imageGamma,
-			saturation: params.saturation,
-			vibrance: params.vibrance
-		};
-		const grid = computeCellGrid(px, w, h, params.resolution);
-		const adjusted = isNeutralAdjustment(adjustments)
-			? grid
-			: { ...grid, ...adjustColors(grid.r, grid.g, grid.b, adjustments) };
-		const pxPerMm = w / outputWidthEff;
-		const maskInsetPx = marginPx;
-		const wobble = wobbleOptions(pxPerMm);
-		return layers
-			.filter((layer) => layer.enabled)
-			.map((layer) => {
-				const values = extractChannel(
-					adjusted.r,
-					adjusted.g,
-					adjusted.b,
-					layer.channel,
-					layer.color
-				);
-				const seg = segmentGrid(values, adjusted.cols, adjusted.rows, {
-					algorithm: params.algorithm,
-					tolerance: params.tolerance,
-					smoothing: params.smoothing,
-					minRegionSize: params.minRegionSize,
-					slicCellSize: params.slicCellSize,
-					slicCompactness: params.slicCompactness
-				});
-				const geometries = buildRegionGeometries(
-					seg.labels,
-					seg.regionCount,
-					adjusted.cols,
-					adjusted.rows,
-					adjusted.cellW,
-					adjusted.cellH
-				);
-				const hatch = effectiveHatch(layer);
-				const penWidthPx = hatch.penWidthMm * pxPerMm;
-				const minSpacingPx = Math.max(hatch.spacingMinMm * pxPerMm, 0.1);
-				const maxSpacingPx = Math.max(hatch.spacingMaxMm * pxPerMm, minSpacingPx);
-				const thresholdHigh = Math.max(hatch.thresholdHigh, hatch.thresholdLow);
-				const spacingOptions = {
-					curve: 'coverage' as const,
-					gamma: hatch.gamma,
-					inkBoost: hatch.inkBoost
-				};
-				const segments = geometries.map((geometry) => {
-					const ink = seg.regionMean[geometry.id];
-					if (ink < hatch.thresholdLow || ink > thresholdHigh) return [];
-					const spacing = spacingForInk(
-						ink,
-						penWidthPx,
-						minSpacingPx,
-						maxSpacingPx,
-						spacingOptions
-					);
-					const angle = angleForRegion(layer, {
-						boundsW: geometry.maxX - geometry.minX,
-						boundsH: geometry.maxY - geometry.minY
-					});
-					const lines = hatchPolygon(geometry.loops, angle, spacing, penWidthPx);
-					return maskInsetPx > 0
-						? clipSegmentsToRect(lines, maskInsetPx, maskInsetPx, w - maskInsetPx, h - maskInsetPx)
-						: lines;
-				});
-				return {
-					layer,
-					penWidthPx,
-					segments,
-					polylines: wobble
-						? segments.map((segmentList) => handDrawnPolylines(segmentList, wobble))
-						: undefined
-				};
-			});
-	};
-
 	/** render export layers to a raster blob, mirroring the preview style */
 	const renderRasterBlob = async (
 		exportLayers: ExportLayer[],
@@ -2715,19 +2168,11 @@
 		const ctx = canvas.getContext('2d');
 		if (!ctx) return null;
 		ctx.scale(canvas.width / w, canvas.height / h);
-		ctx.fillStyle = '#FFFEF7'; // warm paper white
+		ctx.fillStyle = PAPER_COLOR;
 		ctx.fillRect(0, 0, w, h);
 		setInkStyle(ctx);
 		for (const { layer, penWidthPx, segments, polylines } of exportLayers) {
-			ctx.strokeStyle = layer.color;
-			ctx.lineWidth = penWidthPx;
-			ctx.beginPath();
-			if (polylines) {
-				for (const lineList of polylines) tracePolylines(ctx, lineList);
-			} else {
-				for (const segmentList of segments) traceSegments(ctx, segmentList);
-			}
-			ctx.stroke();
+			strokeLayer(ctx, { color: layer.color, penWidthPx, segments, polylines });
 		}
 		// the context is still scaled to the source coordinate space, so the
 		// watermark lands proportionally regardless of the raster scale
@@ -2779,21 +2224,25 @@
 				await seekVideo(el, frameTime(frame, video.fps, videoDuration));
 				// the seek may have resolved on a decode error rather than a frame
 				if (exporting.cancel || el.error) return;
-				grabCtx.setTransform(1, 0, 0, 1, 0, 0);
-				grabCtx.fillStyle = '#fff';
-				grabCtx.fillRect(0, 0, grabCanvas.width, grabCanvas.height);
-				grabCtx.setTransform(
-					frameView.a,
-					frameView.b,
-					frameView.c,
-					frameView.d,
-					frameView.e,
-					frameView.f
+				drawSourceFrame(
+					grabCtx,
+					el,
+					el.videoWidth,
+					el.videoHeight,
+					frameView,
+					grabCanvas.width,
+					grabCanvas.height
 				);
-				grabCtx.drawImage(el, 0, 0, el.videoWidth, el.videoHeight);
-				grabCtx.setTransform(1, 0, 0, 1, 0, 0);
 				const px = grabCtx.getImageData(0, 0, grabCanvas.width, grabCanvas.height).data;
-				const exportLayers = computeExportLayers(px, grabCanvas.width, grabCanvas.height);
+				const exportLayers = renderFrame(
+					px,
+					grabCanvas.width,
+					grabCanvas.height,
+					params,
+					layers,
+					grabCanvas.width / outputWidthEff,
+					marginPx
+				);
 				const name = `frame-${String(frame).padStart(5, '0')}`;
 				if (video.exportSvg) {
 					const svg = buildSvgDocument(
@@ -3145,6 +2594,14 @@
 		if (dri && Number.isFinite(bound)) dri.update();
 	});
 </script>
+
+<PicturePipeline
+	picture={pic}
+	frameW={imgWidth}
+	frameH={imgHeight}
+	pxPerMm={imgWidth && outputWidthEff ? imgWidth / outputWidthEff : 0}
+	maskInsetPx={marginPx}
+/>
 
 <svelte:head>
 	<title>RSTR studio — turn your images into unique art</title>
