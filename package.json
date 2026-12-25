@@ -15,7 +15,8 @@
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
 		"lint": "prettier --check . && eslint .",
 		"format": "prettier --write .",
-		"test:unit": "vitest"
+		"test:unit": "vitest",
+		"cutout:fetch": "node scripts/fetch-cutout-assets.mjs"
 	},
 	"devDependencies": {
 		"@eslint/js": "^10.0.1",
@@ -44,6 +45,7 @@
 	"dependencies": {
 		"@stanko/dual-range-input": "^1.0.1",
 		"clsx": "^2.1.1",
+		"onnxruntime-web": "1.31.1",
 		"paper": "^0.12.18",
 		"tailwind-merge": "^3.6.0",
 		"tailwind-variants": "^3.3.1",

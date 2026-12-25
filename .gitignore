@@ -28,6 +28,9 @@ test-results/
 
 /downloads/
 
+# Local copy of the background removal model and runtime (npm run cutout:fetch)
+/cutout-assets/
+
 # Wrangler local state
 .wrangler/
 

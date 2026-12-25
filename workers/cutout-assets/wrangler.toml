@@ -1,0 +1,23 @@
+# rstr-cutout-assets: the background removal model and runtime, served from
+# R2 on a path of the site's own domain.
+#
+# One-time setup and upload are described in README.md. Deploy (from this
+# directory, needs a one-time `npx wrangler login`):
+#   npx wrangler deploy
+#
+# The route below must sit on the hostname the app itself is served from:
+# the app asks for /cutout/manifest.json on its own origin and uses this
+# copy when that answers.
+
+name = "rstr-cutout-assets"
+main = "src/index.js"
+compatibility_date = "2026-07-01"
+workers_dev = false
+routes = [{ pattern = "rstr.d17e.dev/cutout/*", zone_name = "d17e.dev" }]
+
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "rstr-cutout-assets"
+
+[observability]
+enabled = true

@@ -40,6 +40,9 @@ export default [
 			'.svelte-kit/',
 			'dist/',
 			'_docs/',
+			// local copy of the background removal runtime (npm run cutout:fetch):
+			// minified third-party files, ignored by git
+			'cutout-assets/',
 			// The /classic page and the code behind it are kept as a nostalgic
 			// snapshot of RSTR's early days. That code is intentionally frozen —
 			// we don't lint it, we just keep it running.

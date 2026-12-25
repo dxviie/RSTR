@@ -71,7 +71,14 @@
 	import { polylinesToSegments } from '$lib/rstr2/handDrawn';
 	import { effectiveHatch, renderFrame } from '$lib/rstr2/pipeline';
 	import { PAPER_COLOR, setInkStyle, strokeLayer, strokeLayerIn } from '$lib/rstr2/draw';
-	import { createFrameReader, drawSourceFrame } from '$lib/rstr2/sourcePixels';
+	import {
+		createFrameReader,
+		cutPixels,
+		drawSourceFrame,
+		matteThreshold
+	} from '$lib/rstr2/sourcePixels';
+	import { CutoutJob } from '$lib/studio/cutoutJob.svelte';
+	import { cutoutSizeLabel } from '$lib/rstr2/cutout/assets';
 	import { Picture, plainCopy } from '$lib/studio/picture.svelte';
 	import PicturePipeline from '$lib/studio/PicturePipeline.svelte';
 	import { buildSvgDocument, type ExportLayer } from '$lib/rstr2/svgExport';
@@ -356,6 +363,8 @@
 		// file pickers (image/video/import) and the dice's own options aren't config edits
 		if (target instanceof HTMLInputElement && target.type === 'file') return;
 		if (target?.closest?.('.dice-config')) return;
+		// neither is what belongs to the picture and not to its look (the cut-out)
+		if (target?.closest?.('.picture-only')) return;
 		markSettingsEdited();
 	};
 
@@ -654,6 +663,9 @@
 	// a crop (and a page format) belongs to the content it framed — new
 	// sources start over; the output width setting itself is kept
 	const resetViewState = () => {
+		cutoutJob.cancelFor(pic);
+		cutoutJob.clearNotes();
+		pic.clearMatte();
 		Object.assign(view, identityView());
 		Object.assign(inspect, fitInspectView());
 		stageMode = 'inspect';
@@ -732,11 +744,95 @@
 		const w = imgWidth;
 		const h = imgHeight;
 		if (!src || !w || !h) return;
-		const frame = readFrame(src, srcWidth, srcHeight, view, w, h);
+		const matte = pic.cutout.on ? pic.matteCanvas : null;
+		const frame = readFrame(src, srcWidth, srcHeight, view, w, h, matte);
 		if (!frame) return;
-		pic.pixels = frame.pixels;
+		pic.framePixels = frame.pixels;
+		pic.frameMatte = frame.matte;
+		pic.pixels = frame.matte
+			? cutPixels(frame.pixels, frame.matte, matteThreshold(pic.cutout.edge))
+			: frame.pixels;
 		pic.previewBase = frame.previewBase;
 	};
+
+	//***************************************************************
+	// 											BACKGROUND REMOVAL
+	//***************************************************************
+
+	// A model finds the subject once per source and leaves a matte on the
+	// picture. From then on the cut is cheap: the matte is read through the
+	// same view as the source, and every pixel under the edge threshold goes
+	// transparent before the cell grid is built, which makes the background
+	// paper the picture does not cover. Moving the crop or the edge never
+	// runs the model again.
+	const cutoutJob = new CutoutJob();
+	// once a picture is up, find out whether the model is already on this
+	// device, so the switch can name the download when it is not
+	$effect(() => {
+		if (previewBase && !videoSrc) untrack(() => void cutoutJob.probe());
+	});
+	// what the first use downloads, for the label next to the switch
+	const CUTOUT_DOWNLOAD_LABEL = cutoutSizeLabel();
+	// stills only: a video would need the model on every frame
+	const cutoutAvailable = $derived(!videoSrc && previewBase !== null);
+
+	const setCutout = async (on: boolean) => {
+		const picture = pic;
+		if (!on) {
+			cutoutJob.cancelFor(picture);
+			if (!picture.cutout.on) return;
+			picture.cutout.on = false;
+			extractSourcePixels();
+			return;
+		}
+		if (!picture.matte && !(await cutoutJob.run(picture))) return;
+		picture.cutout.on = true;
+		extractSourcePixels();
+		// show what was cut for a moment, like an adjust slider would
+		noteAdjust();
+	};
+
+	// the edge slider: re-cut the frame already read, once per animation frame
+	let edgeRaf = 0;
+	const noteCutoutEdge = () => {
+		noteAdjust();
+		if (edgeRaf) return;
+		edgeRaf = requestAnimationFrame(() => {
+			edgeRaf = 0;
+			if (!pic.cutout.on || !pic.framePixels || !pic.frameMatte) return;
+			pic.pixels = cutPixels(pic.framePixels, pic.frameMatte, matteThreshold(pic.cutout.edge));
+		});
+	};
+
+	const cutoutProgress = $derived.by(() => {
+		if (cutoutJob.phase === 'download') {
+			const mb = (bytes: number) => (bytes / 1e6).toFixed(0);
+			return cutoutJob.total
+				? `${mb(cutoutJob.loaded)} / ${mb(cutoutJob.total)} MB`
+				: `${mb(cutoutJob.loaded)} MB`;
+		}
+		if (cutoutJob.phase === 'load') return 'starting the model…';
+		if (cutoutJob.phase === 'run') return 'finding the subject…';
+		return '';
+	});
+	const cutoutFraction = $derived(
+		cutoutJob.phase === 'download'
+			? cutoutJob.total
+				? cutoutJob.loaded / cutoutJob.total
+				: 0
+			: cutoutJob.busy
+				? 1
+				: 0
+	);
+	const CUTOUT_TIP = $derived(
+		`draw only the subject: a model that runs in your browser finds it and the background stays bare paper. Your image never leaves this device.${
+			cutoutJob.cached === false
+				? ` The model (${CUTOUT_DOWNLOAD_LABEL}) is fetched on first use and kept on this device.`
+				: ''
+		}`
+	);
+	const CUTOUT_EDGE_TIP =
+		'where the cut runs through the soft edge of the subject: lower keeps more of the fringe (hair, fur, shadows), higher cuts closer in';
 
 	/** live view of the reframed source on the stage while a gesture runs */
 	const drawCropPreview = (withGrid: boolean) => {
@@ -1374,6 +1470,9 @@
 		img.src = src;
 	});
 
+	// how much of its color the removed background keeps in the preview
+	const CUT_PREVIEW_KEEP = 0.22;
+
 	// 1b. adjust preview: draw the adjusted source while sliders are active
 	// or the input thumb is held down
 	$effect(() => {
@@ -1395,13 +1494,21 @@
 		const imageData = ctx.createImageData(base.w, base.h);
 		const data = imageData.data;
 		const alpha = base.alpha;
+		// real reads: the cut moves with the switch and the edge slider
+		const matte = pic.cutout.on ? base.matte : null;
+		const edge = pic.cutout.edge;
 		for (let i = 0, p = 0; i < base.w * base.h; i++, p += 4) {
 			// where the frame holds no picture the paper stays as it is:
 			// the adjustments have nothing to change there
-			const bare = alpha !== null && alpha[i] < 0.5;
-			data[p] = bare ? 255 : r[i] * 255;
-			data[p + 1] = bare ? 255 : g[i] * 255;
-			data[p + 2] = bare ? 255 : b[i] * 255;
+			if (alpha !== null && alpha[i] < 0.5) {
+				data[p] = data[p + 1] = data[p + 2] = data[p + 3] = 255;
+				continue;
+			}
+			// what the cut-out removes stays visible, washed out towards paper
+			const keep = matte !== null && matte[i] < edge ? CUT_PREVIEW_KEEP : 1;
+			data[p] = (r[i] * keep + 1 - keep) * 255;
+			data[p + 1] = (g[i] * keep + 1 - keep) * 255;
+			data[p + 2] = (b[i] * keep + 1 - keep) * 255;
 			data[p + 3] = 255;
 		}
 		ctx.putImageData(imageData, 0, 0);
@@ -2831,6 +2938,84 @@
 						/>
 					</label>
 				{/each}
+				<div class="cutout picture-only">
+					<label
+						class="check-row"
+						class:off={!cutoutAvailable}
+						title={videoSrc ? 'background removal works on still images, not on video' : CUTOUT_TIP}
+					>
+						<input
+							type="checkbox"
+							checked={pic.cutout.on || cutoutJob.busy}
+							disabled={!cutoutAvailable}
+							onchange={(event) => setCutout(event.currentTarget.checked)}
+						/>
+						<span>remove background</span>
+						{#if cutoutAvailable && !pic.matte && !cutoutJob.busy && cutoutJob.cached === false}
+							<span class="cutout-size">{CUTOUT_DOWNLOAD_LABEL}, once</span>
+						{/if}
+					</label>
+					{#if cutoutJob.busy}
+						<div class="seq-progress">
+							<div class="seq-progress-bar" class:pulse={cutoutJob.phase !== 'download'}>
+								<div class="seq-progress-fill" style={`width: ${cutoutFraction * 100}%`}></div>
+							</div>
+							<span class="seq-progress-text">{cutoutProgress}</span>
+							<button
+								class="icon-btn remove"
+								onclick={() => cutoutJob.cancel()}
+								title="stop: nothing half-done is kept"
+								aria-label="stop removing the background">✕</button
+							>
+						</div>
+						{#if cutoutJob.phase === 'download'}
+							<p class="cutout-note">
+								fetching the model{cutoutJob.source === 'upstream'
+									? ' from huggingface.co and jsdelivr.net'
+									: ''}, once. your image stays on this device.
+							</p>
+						{/if}
+					{:else if cutoutJob.phase === 'error'}
+						<p class="cutout-note cutout-error" role="alert">{cutoutJob.error}</p>
+					{:else if pic.cutout.on && cutoutJob.unsure}
+						<p class="cutout-note">
+							the model found no clear subject in this image, so the cut may be patchy.
+						</p>
+					{/if}
+					{#if pic.cutout.on}
+						<label class="slider-row" title={CUTOUT_EDGE_TIP}>
+							<span>edge</span>
+							<input
+								type="range"
+								min="0.05"
+								max="0.95"
+								step="0.01"
+								bind:value={pic.cutout.edge}
+								use:inkRange={pic.cutout.edge}
+								onpointerdown={noteCutoutEdge}
+								oninput={noteCutoutEdge}
+							/>
+							<input
+								type="number"
+								min="0.05"
+								max="0.95"
+								step="0.01"
+								bind:value={pic.cutout.edge}
+								oninput={noteCutoutEdge}
+							/>
+						</label>
+						<label
+							class="select-row"
+							title="what happens to the part that was cut away. Giving it a style of its own comes with several pictures in one plot."
+						>
+							<span>background</span>
+							<select disabled>
+								<option selected>blank paper</option>
+								<option>its own style</option>
+							</select>
+						</label>
+					{/if}
+				</div>
 			</section>
 
 			{#if videoSrc}
@@ -4937,6 +5122,53 @@
 		font-size: 0.68rem;
 	}
 
+	.cutout {
+		display: flex;
+		flex-direction: column;
+		gap: 0.3rem;
+	}
+	.cutout .check-row.off {
+		opacity: 0.5;
+		cursor: default;
+	}
+	.cutout-size {
+		margin-left: auto;
+		font-family: 'mono-bold', monospace;
+		font-size: 0.6rem;
+		white-space: nowrap;
+	}
+	.cutout-note {
+		margin: 0;
+		font-family: 'serif-text', serif;
+		font-size: 0.66rem;
+		line-height: 1.35;
+		color: var(--muted);
+	}
+	.cutout-error {
+		color: #c53030;
+	}
+	.cutout .select-row > span {
+		width: 6rem;
+		flex-shrink: 0;
+		font-size: 0.68rem;
+	}
+	.seq-progress-bar.pulse .seq-progress-fill {
+		animation: cutout-pulse 1.1s ease-in-out infinite alternate;
+	}
+	@keyframes cutout-pulse {
+		from {
+			opacity: 0.35;
+		}
+		to {
+			opacity: 0.9;
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.seq-progress-bar.pulse .seq-progress-fill {
+			animation: none;
+			opacity: 0.6;
+		}
+	}
 	.check-row {
 		display: flex;
 		align-items: center;
