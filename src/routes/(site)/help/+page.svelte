@@ -21,6 +21,7 @@
 	// the annotated screenshot.
 	const SECTIONS: HelpSection[] = [
 		{ id: 'overview', title: 'overview' },
+		{ id: 'dice', title: 'dice, reset & locks' },
 		{
 			id: 'image',
 			title: 'image',
@@ -54,7 +55,7 @@
 			title: 'presets',
 			num: 5,
 			color: '#fb8500',
-			blurb: 'randomize everything, or save and share complete looks.'
+			blurb: 'apply a built-in look, or save and share your own.'
 		},
 		{
 			id: 'layers',
@@ -178,6 +179,46 @@
 			</li>
 		{/each}
 	</ol>
+
+	<section id="dice">
+		<h2>dice, reset & locks</h2>
+		<p class="section-note">
+			Every settings section carries its own tools in its title. They only ever touch that section,
+			so you can reroll the lines and keep the pens you like.
+		</p>
+		<dl>
+			<dt>dice</dt>
+			<dd>
+				Segmentation, lines and layers each have a dice. It rolls that section and leaves the rest
+				of your look alone.
+			</dd>
+			<dt>undo</dt>
+			<dd>
+				Shows up after a roll or a reset and steps back through them, one at a time. It goes away
+				once you change something in the section by hand.
+			</dd>
+			<dt>reset</dt>
+			<dd>
+				Shows up when a section has drifted from where the look started, and puts it back there. The
+				start is the preset or settings file you last applied. The image adjustments have a reset
+				too.
+			</dd>
+			<dt>locks</dt>
+			<dd>
+				Click the name of a segmentation or lines setting to lock it. A padlock appears next to it,
+				and the dice and reset leave it alone. You can still change it by hand, and applying a
+				preset still replaces it. Pen width starts out locked, because it's the pen in your plotter.
+				Locks are remembered in this browser.
+			</dd>
+			<dt>layers dice options</dt>
+			<dd>
+				The button next to the layers dice picks what a roll may change: inks, channels, angles,
+				line overrides and the layer count. "Only pen sets that exist" takes the inks, channels and
+				pen width from a built-in preset instead, so the result stays plottable with pens that are
+				really out there.
+			</dd>
+		</dl>
+	</section>
 
 	<section id="image">
 		<h2>image</h2>
@@ -337,19 +378,16 @@
 				lazy waves.
 			</dd>
 			<dt>variation</dt>
-			<dd>Rerolls the wobble pattern without changing its character.</dd>
+			<dd>
+				Rerolls the wobble pattern without changing its character. The small dice next to it picks a
+				new pattern for you.
+			</dd>
 		</dl>
 	</section>
 
 	<section id="presets">
-		<h2>presets & randomize</h2>
+		<h2>presets</h2>
 		<dl>
-			<dt>randomize</dt>
-			<dd>
-				The dice rolls all segmentation, lines and layer settings. "Stick to built-in presets"
-				limits the roll to ink + pen combinations that physically exist, so the result stays
-				plottable.
-			</dd>
 			<dt>presets</dt>
 			<dd>
 				Apply a built-in look, or save your current settings under a name. Saved presets live in
@@ -553,13 +591,13 @@
 			</dd>
 			<dt>settings persistence</dt>
 			<dd>
-				This browser remembers your settings from the moment you first edit one. Until then, every
-				visit rolls a fresh random preset.
+				This browser remembers your settings from the moment you first edit one or roll a dice.
+				Until then, every visit opens on a random built-in preset.
 			</dd>
 			<dt>real ink colors</dt>
 			<dd>
-				The palettes behind the randomize button come from real fountain-pen inks, so a random roll
-				always lands on colors you can plot with. They follow the ranges from
+				The palettes behind the layers dice come from real fountain-pen inks, so a roll always lands
+				on colors you can plot with. They follow the ranges from
 				<a href="https://www.de-atramentis.com/en/Artist-ink-/" target="_blank" rel="noopener"
 					>De Atramentis</a
 				>,

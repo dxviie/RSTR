@@ -1,15 +1,17 @@
 # RNG profiles — tuning and shipping the studio dice
 
-The **randomize** button on `/studio` (“the dice”) rolls a complete look:
-segmentation settings, line settings, the layer stack, hatch angles and the
-ink palette. Everything about _how_ it rolls is described by an **RNG
-profile**: one sampling distribution per numeric parameter, weighted picks
-for the discrete choices, and the colour-scheme knobs. This document covers
+The dice on `/studio` roll one section at a time: segmentation settings,
+line settings, or the layer stack with its hatch angles and ink palette.
+Each has its own dice in the section title (see
+[Section dice](#section-dice)). Everything about _how_ they roll is
+described by an **RNG profile**: one sampling distribution per numeric
+parameter, weighted picks for the discrete choices, and the colour-scheme
+knobs. This document covers
 the profile model, the debug panel that edits profiles visually, and the
 workflow for shipping a tuned profile to everyone.
 
 The cardinal rule of the whole system: **with no dev state present, the dice
-rolls exactly the first entry of `rngBuiltinProfiles.ts`** — currently the
+roll exactly the first entry of `rngBuiltinProfiles.ts`** — currently the
 tuned `'built-in copy'` profile — through `Math.random`. The raw
 `RANDOM_CURVES` tables stay available as the `'built-in'` profile (and as
 the sanitizer's fallback), and the profile machinery itself adds no drift:
@@ -18,16 +20,57 @@ a default-profile roll is pinned bit-for-bit against a profile-less roll
 
 ## Module map
 
-| File (in `src/lib/rstr2/`)     | Responsibility                                                                                                                                                               |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `randomize.ts`                 | The roll itself: `RANDOM_CURVES` / `ALGORITHM_WEIGHTS` / `CHANNEL_WEIGHTS` (the shipped tuning tables), the `RngProfile` type, `defaultRngProfile()`, `randomizeSettings()`. |
-| `distributions.ts`             | The sampling strategies (`Distribution`): shapes, sampling, density (for drawing), kind conversion, validation.                                                              |
-| `rngSources.ts`                | The raw random streams (`Rng`): `Math.random` plus seeded mulberry32 / sfc32 / xoshiro128\*\*.                                                                               |
-| `inkColors.ts`                 | Ink palette + harmony sets, and `ColorRollOptions` — the colour knobs a profile can override.                                                                                |
-| `rngBuiltinProfiles.ts`        | **The registry of shipped profiles.** Paste generated profiles here to ship them.                                                                                            |
-| `rngProfiles.ts`               | Profile storage/sanitizing, editor metadata (`CURVE_META`), JSON file exchange, `rngProfileToCode()`.                                                                        |
-| `rngRuntime.svelte.ts`         | Shared runtime state: active profile, advancing rng source, the roll log. The studio dice and the panel both roll through here.                                              |
-| `src/lib/components/rngdebug/` | The panel UI: `RngDebugPanel.svelte`, `CurveEditor.svelte`, `WeightsEditor.svelte`.                                                                                          |
+| File (in `src/lib/rstr2/`)     | Responsibility                                                                                                                                                                                                                                                                    |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `randomize.ts`                 | The rolls themselves: `RANDOM_CURVES` / `ALGORITHM_WEIGHTS` / `CHANNEL_WEIGHTS` (the shipped tuning tables), the `RngProfile` type, `defaultRngProfile()`, the section rolls `rollSegmentation()` / `rollLines()` / `rollLayers()` and `randomizeSettings()`, the three in a row. |
+| `sectionDice.ts`               | What the studio keeps around the dice: which settings a section holds, the baseline that reset goes back to, undo steps, the stored locks and layers dice options.                                                                                                                |
+| `distributions.ts`             | The sampling strategies (`Distribution`): shapes, sampling, density (for drawing), kind conversion, validation.                                                                                                                                                                   |
+| `rngSources.ts`                | The raw random streams (`Rng`): `Math.random` plus seeded mulberry32 / sfc32 / xoshiro128\*\*.                                                                                                                                                                                    |
+| `inkColors.ts`                 | Ink palette + harmony sets, and `ColorRollOptions` — the colour knobs a profile can override.                                                                                                                                                                                     |
+| `rngBuiltinProfiles.ts`        | **The registry of shipped profiles.** Paste generated profiles here to ship them.                                                                                                                                                                                                 |
+| `rngProfiles.ts`               | Profile storage/sanitizing, editor metadata (`CURVE_META`), JSON file exchange, `rngProfileToCode()`.                                                                                                                                                                             |
+| `rngRuntime.svelte.ts`         | Shared runtime state: active profile, advancing rng source, the roll log. The section dice and the panel both roll through here.                                                                                                                                                  |
+| `src/lib/components/rngdebug/` | The panel UI: `RngDebugPanel.svelte`, `CurveEditor.svelte`, `WeightsEditor.svelte`.                                                                                                                                                                                               |
+
+## Section dice
+
+The studio has no button that rolls everything. Segmentation, lines and
+layers each carry a dice in their section title, next to an undo and a
+reset, and each dice calls one roll:
+
+| Dice         | Roll                                             | Rolls                                                                          |
+| ------------ | ------------------------------------------------ | ------------------------------------------------------------------------------ |
+| segmentation | `rollSegmentation(params, rng, profile, locked)` | the algorithm and the six segmentation curves                                  |
+| lines        | `rollLines(params, rng, profile, locked)`        | pen width, the spacing and threshold pairs, gamma, boost                       |
+| layers       | `rollLayers(settings, rng, profile, options)`    | layer count, inks, channels, angles and per-layer overrides, each one optional |
+
+- **Locks.** A user can lock any segmentation or lines row by clicking its
+  name; pen width starts locked. A locked row keeps its value but **still
+  takes its draw**, so on a seeded source a lock never shifts what the other
+  rows land on. The two ranges lock as one row each.
+- **Layers options** (`LayerRollOptions`). The layers dice can leave inks,
+  channels, angles, overrides or the layer count alone. A part that is off
+  draws nothing. A layer that stays keeps its id, its enabled flag and every
+  part that is off; when the count grows with inks or channels off, only the
+  added layers get an ink and a channel, picked around the ones in use.
+  Rows locked under lines are passed along as `lockedRows`: their per-layer
+  overrides are left as they are.
+- **Pen sets** (`penSets`, "only pen sets that exist" in the panel). The
+  stack comes verbatim from a random built-in preset and only the angles
+  roll. The preset's pen width is written onto the layers as an override,
+  so the lines section stays untouched. With pen width locked, no pen width
+  changes at all.
+- The hand-drawn **variation** has a small dice of its own. It draws one
+  number from the active source and is not part of any profile.
+- **Reset and undo** never draw: reset puts a section back to the baseline
+  (the preset, example or settings file last applied), undo steps back
+  through that section's rolls and resets until the section is edited by
+  hand. Both live in `sectionDice.ts` and the studio page.
+
+`randomizeSettings` is the whole look in one call: `rollSegmentation`, then
+`rollLines`, then a fresh `rollLayers`, on one run of draws. Only the debug
+panel still calls it (see [The debug panel](#the-debug-panel)), and it is
+what the tests below pin.
 
 ## What a roll does
 
@@ -66,7 +109,10 @@ a default-profile roll is pinned bit-for-bit against a profile-less roll
 With **stick to built-in presets** on, the ink + pen-width combination comes
 verbatim from a random built-in preset (the physical pen sets that exist)
 and only the plot-safe parameters and angles roll. The colour knobs are not
-consulted on that path — the preset _is_ the palette.
+consulted on that path — the preset _is_ the palette. In a whole-look roll
+the preset's pen width lands on the global lines setting; the layers dice's
+pen-set option puts it on the layers instead, because that dice has no
+business in the lines section.
 
 ## The RngProfile schema
 
@@ -180,10 +226,14 @@ A dev-only surface on `/studio` — end users never see it.
 - **rng source** — the raw random stream. `Math.random` is the production
   default; pick a seeded source to make rolls replayable. `⚄ new` draws a
   fresh seed, `↺ restart` replays the sequence from the top.
-- **roll** — `🎲 roll & apply` is the same action as the dice button
-  (honours the _stick to built-in presets_ toggle). Below it, the **roll
-  log**: the last 30 rolls with their full settings — expand for the exact
-  parameter values and layer chips, `↩ apply` to bring any of them back.
+- **roll** — `🎲 roll the whole look & apply` rolls segmentation, lines
+  and layers in one go, with its own _stick to built-in presets_ toggle.
+  This is the only place a whole look is still rolled. Next to it, one
+  button per section fires the studio's own dice (the open panel covers the
+  left pane); those honour the locked rows and the layers dice options.
+  Below, the **roll log**: the last 30 rolls, section dice included, each
+  with the full settings after the roll and what was rolled. Expand one for
+  the exact parameter values and layer chips, `↩ apply` to bring it back.
 - **curves** — one card per parameter, grouped like the studio panels. The
   grey histogram is the **ground truth**: 2 500 actual samples after
   clamping and step-rounding (bound pile-ups and step combing included);
@@ -273,9 +323,13 @@ Rules of the registry:
 ## Extending the system
 
 - **New rolled parameter:** add its curve to `RANDOM_CURVES` and roll it in
-  `randomizeSettings` (`randomize.ts`), then give it editor metadata in
-  `CURVE_META` (`rngProfiles.ts`). Old stored profiles pick up the new
-  curve's shipped values automatically via sanitizing.
+  its section's roll (`rollSegmentation` / `rollLines` in `randomize.ts`,
+  with its row in `SEGMENTATION_DICE_ROWS` / `LINES_DICE_ROWS`), list the
+  row in `SECTION_ROWS` (`sectionDice.ts`) so reset and the locks know it,
+  then give it editor metadata in `CURVE_META` (`rngProfiles.ts`). Old
+  stored profiles pick up the new curve's shipped values automatically via
+  sanitizing. `sectionDice.test.ts` fails when a parameter belongs to no
+  section.
 - **New distribution kind:** extend the `Distribution` union and the
   switches in `distributions.ts` (`sampleDistribution`,
   `distributionDensity`, `describeDistribution`, `convertDistribution`,
@@ -311,3 +365,11 @@ Rules of the registry:
   to degrade.
 - `randomize.test.ts` is the original dice suite, untouched — it must keep
   passing without modification.
+- `sectionRolls.test.ts` pins the section dice: the whole-look roll equals
+  the three section rolls in a row on the same draws, each roll stays inside
+  its section, a locked row keeps its value without shifting the other rows,
+  a layer part that is off is left alone and draws nothing, and pen sets
+  only produce built-in stacks.
+- `sectionDice.test.ts` pins the bookkeeping: every look parameter sits in
+  exactly one section row, reset and "differs" skip locked rows, undo breaks
+  at a hand edit, and broken storage falls back to the defaults.

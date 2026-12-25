@@ -73,7 +73,7 @@
 						<h3>shape the lines</h3>
 						<p>
 							Then mess with all the buttons. The lines redraw as you go, so you see right away what
-							each setting does. Stuck? Roll the dice for a random look in real ink colors, or start
+							each setting does. Stuck? Roll the dice on any section, in real ink colors, or start
 							from a preset.
 						</p>
 					</div>

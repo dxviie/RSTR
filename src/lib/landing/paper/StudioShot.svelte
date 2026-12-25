@@ -71,7 +71,7 @@
 		{
 			n: 5,
 			name: 'presets',
-			line: 'roll the dice or save a look',
+			line: 'pick a look or save your own',
 			side: 'right',
 			box: [81.6, 5.27, 17.99, 17.74],
 			ly: 12.5

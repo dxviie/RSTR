@@ -12,6 +12,7 @@ Versions up to 2.3.0 were tagged after the fact, on the commit that was live at 
 
 ## Unreleased
 
+- Studio: a dice for every section. Segmentation, lines and layers each roll on their own, next to an undo and a reset back to the preset you started from. Click a setting's name to lock it, and the dice and reset skip it; pen width starts locked. The layers dice lets you pick what it changes: inks, channels, angles, line overrides, layer count, or only pen sets that exist. The one randomize-everything button is gone.
 - Studio: zoom into the artwork on the canvas. Scroll or pinch to zoom, drag to move around, double-click to zoom in or see the whole sheet. Nothing re-renders, the lines stay sharp, and the zoom holds while you change settings. Moving the input inside the sheet is now its own mode. Switch to it with the arrows button on the canvas, or press R.
 - Version numbers: the footer shows which version is running, with a link to its release notes.
 - A roadmap on the landing page: what's planned, what shipped, and a way to suggest something.

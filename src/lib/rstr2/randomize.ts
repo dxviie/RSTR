@@ -1,5 +1,10 @@
 // The dice: randomized settings for the v2 pipeline.
 //
+// The studio rolls one section at a time — rollSegmentation, rollLines and
+// rollLayers below, each behind its own dice in the panel. randomizeSettings
+// is the three in a row: the whole-look roll the rng debug panel keeps for
+// tuning profiles.
+//
 // Randomness is gaussian by default, not uniform — every parameter gets its
 // own curve so the rolls cluster around values that tend to produce good
 // plots while still reaching into the weird ends of each range now and then.
@@ -252,47 +257,61 @@ const orderEffectivePair = (
 const rolledOverrides = (
 	rng: Rng,
 	profile: RngProfile,
-	globals: Rstr2Params
+	globals: Rstr2Params,
+	kept: Partial<Record<LayerOverrideKey, number | null>> = {}
 ): Record<LayerOverrideKey, number | null> => {
 	const overrides = {} as Record<LayerOverrideKey, number | null>;
 	for (const key of LAYER_OVERRIDE_KEYS) {
+		// a kept field (its row is locked in the panel) is not rolled at all
+		if (key in kept) {
+			overrides[key] = kept[key] ?? null;
+			continue;
+		}
 		const chance = profile.layerOverrideChances[key];
 		overrides[key] =
 			chance > 0 && rng() < chance
 				? sampleDistribution(profile.curves[OVERRIDE_VALUE_CURVES[key]], rng)
 				: null;
 	}
-	orderEffectivePair(
-		overrides,
-		'spacingMinMm',
-		'spacingMaxMm',
-		globals.spacingMinMm,
-		globals.spacingMaxMm
-	);
-	orderEffectivePair(
-		overrides,
-		'thresholdLow',
-		'thresholdHigh',
-		globals.hatchThresholdLow,
-		globals.hatchThresholdHigh
-	);
+	// the rows lock as pairs, so a kept pair is left exactly as it was
+	if (!('spacingMinMm' in kept)) {
+		orderEffectivePair(
+			overrides,
+			'spacingMinMm',
+			'spacingMaxMm',
+			globals.spacingMinMm,
+			globals.spacingMaxMm
+		);
+	}
+	if (!('thresholdLow' in kept)) {
+		orderEffectivePair(
+			overrides,
+			'thresholdLow',
+			'thresholdHigh',
+			globals.hatchThresholdLow,
+			globals.hatchThresholdHigh
+		);
+	}
 	return overrides;
 };
 
-const randomLayer = (
-	rng: Rng,
-	taken: Set<LayerChannel>,
-	ink: InkColor,
-	profile: RngProfile,
-	globals: Rstr2Params
-): LayerConfig => {
-	// The channel pick prefers, in order: a whole new information axis (see
-	// CHANNEL_AXES — guarantees min(count, 4) distinct axes per stack), then
-	// an unused channel that is not the exact negative of a taken one (a
-	// c+r style pair inks to a constant between them), then any unused
-	// channel — so multi-layer rolls separate the image instead of drawing
-	// the same signal, or its negative, twice. Zero-weighted channels stay
-	// out of the draw unless literally nothing else is left.
+/** every override field inheriting the global — what a fresh layer starts with */
+const inheritedOverrides = (): Record<LayerOverrideKey, null> =>
+	Object.fromEntries(LAYER_OVERRIDE_KEYS.map((key) => [key, null])) as Record<
+		LayerOverrideKey,
+		null
+	>;
+
+/**
+ * One channel for a layer, added to `taken`. The pick prefers, in order: a
+ * whole new information axis (see CHANNEL_AXES — guarantees min(count, 4)
+ * distinct axes per stack), then an unused channel that is not the exact
+ * negative of a taken one (a c+r style pair inks to a constant between
+ * them), then any unused channel — so multi-layer rolls separate the image
+ * instead of drawing the same signal, or its negative, twice. Zero-weighted
+ * channels stay out of the draw unless literally nothing else is left.
+ */
+const rollChannel = (rng: Rng, taken: Set<LayerChannel>, profile: RngProfile): LayerChannel => {
 	const free = profile.channelWeights.filter((option) => !taken.has(option.value));
 	const weighted = free.filter((option) => option.weight > 0);
 	const takenAxes = new Set(Array.from(taken, (used) => CHANNEL_AXES[used]));
@@ -313,24 +332,260 @@ const randomLayer = (
 						: profile.channelWeights;
 	const channel = weightedPick(pool, rng);
 	taken.add(channel);
-	return {
-		id: nextLayerId(),
-		// the layer is named after the pen that draws it, not the channel it reads
-		name: ink.name,
-		channel,
-		color: ink.hex,
-		...randomAngles(rng, profile.curves),
-		// per-layer overrides inherit (null) unless the profile gives a field
-		// a roll chance — see rolledOverrides
-		...rolledOverrides(rng, profile, globals),
-		enabled: true
-	};
+	return channel;
+};
+
+// ─── the section rolls ───────────────────────────────────────────────────────
+
+/** the rows of the segmentation panel its dice rolls, in draw order */
+export const SEGMENTATION_DICE_ROWS = [
+	'algorithm',
+	'resolution',
+	'smoothing',
+	'tolerance',
+	'minRegionSize',
+	'slicCellSize',
+	'slicCompactness'
+] as const;
+
+/** the rows of the lines panel its dice rolls — the two ranges are one row each */
+export const LINES_DICE_ROWS = [
+	'penWidthMm',
+	'spacing',
+	'threshold',
+	'hatchGamma',
+	'inkBoost'
+] as const;
+
+export type SegmentationDiceRow = (typeof SEGMENTATION_DICE_ROWS)[number];
+export type LinesDiceRow = (typeof LINES_DICE_ROWS)[number];
+/** a panel row a dice rolls: the unit the panel's locks work in */
+export type DiceRow = SegmentationDiceRow | LinesDiceRow;
+
+const NO_LOCKS: ReadonlySet<string> = new Set();
+
+/**
+ * Roll the segmentation settings. A locked row keeps its value but still
+ * takes its draw, so on a seeded source locking one row never changes what
+ * the others land on.
+ */
+export const rollSegmentation = (
+	current: Rstr2Params,
+	rng: Rng = Math.random,
+	profile: RngProfile = defaultRngProfile(),
+	locked: ReadonlySet<string> = NO_LOCKS
+): Rstr2Params => {
+	const curves = profile.curves;
+	const rolled = {
+		algorithm: weightedPick(profile.algorithmWeights, rng),
+		resolution: sampleDistribution(curves.resolution, rng),
+		smoothing: sampleDistribution(curves.smoothing, rng),
+		tolerance: sampleDistribution(curves.tolerance, rng),
+		minRegionSize: sampleDistribution(curves.minRegionSize, rng),
+		slicCellSize: sampleDistribution(curves.slicCellSize, rng),
+		slicCompactness: sampleDistribution(curves.slicCompactness, rng)
+	} satisfies Record<SegmentationDiceRow, unknown>;
+	const params: Rstr2Params = { ...current };
+	for (const row of SEGMENTATION_DICE_ROWS) {
+		if (!locked.has(row)) Object.assign(params, { [row]: rolled[row] });
+	}
+	return params;
 };
 
 /**
- * Roll new settings. Adjust (image) parameters and the output size are kept
- * from `current`; segmentation, lines and layers are randomized along the
- * curves of the given profile (the shipped tables above by default).
+ * Roll the line settings: pen width, the spacing and ink-threshold ranges,
+ * ink gamma and ink boost. Locks work as in rollSegmentation; a range is
+ * one row, so both of its ends stay or roll together.
+ */
+export const rollLines = (
+	current: Rstr2Params,
+	rng: Rng = Math.random,
+	profile: RngProfile = defaultRngProfile(),
+	locked: ReadonlySet<string> = NO_LOCKS
+): Rstr2Params => {
+	const curves = profile.curves;
+	const penWidthMm = sampleDistribution(curves.penWidthMm, rng);
+	let spacingMinMm = sampleDistribution(curves.spacingMinMm, rng);
+	let spacingMaxMm = sampleDistribution(curves.spacingMaxMm, rng);
+	if (spacingMaxMm < spacingMinMm) [spacingMinMm, spacingMaxMm] = [spacingMaxMm, spacingMinMm];
+	let hatchThresholdLow = sampleDistribution(curves.hatchThresholdLow, rng);
+	let hatchThresholdHigh = sampleDistribution(curves.hatchThresholdHigh, rng);
+	// the shipped curves cannot cross, but a custom profile's can
+	if (hatchThresholdHigh < hatchThresholdLow) {
+		[hatchThresholdLow, hatchThresholdHigh] = [hatchThresholdHigh, hatchThresholdLow];
+	}
+	const hatchGamma = sampleDistribution(curves.hatchGamma, rng);
+	const inkBoost = sampleDistribution(curves.inkBoost, rng);
+
+	const params: Rstr2Params = { ...current };
+	if (!locked.has('penWidthMm')) params.penWidthMm = penWidthMm;
+	if (!locked.has('spacing')) Object.assign(params, { spacingMinMm, spacingMaxMm });
+	if (!locked.has('threshold')) Object.assign(params, { hatchThresholdLow, hatchThresholdHigh });
+	if (!locked.has('hatchGamma')) params.hatchGamma = hatchGamma;
+	if (!locked.has('inkBoost')) params.inkBoost = inkBoost;
+	return params;
+};
+
+/** what a roll of the layer stack may change */
+export interface LayerRollOptions {
+	/** the pens: ink colour and the layer name that follows it */
+	inks: boolean;
+	/** which image channel each layer reads */
+	channels: boolean;
+	/** the hatch angle ranges */
+	angles: boolean;
+	/** the per-layer line overrides (along the profile's chances) */
+	overrides: boolean;
+	/** how many layers there are — off keeps the current count */
+	count: boolean;
+	/**
+	 * take inks, channels and pen width from a random built-in preset: the
+	 * pen sets that physically exist. The stack is then the preset's, so
+	 * inks, channels, overrides and count above do not apply; angles does.
+	 */
+	penSets: boolean;
+	/**
+	 * rows locked in the lines panel. A locked row's per-layer override is
+	 * left alone too: kept on a layer that stays, inherited on a new one.
+	 */
+	lockedRows?: ReadonlySet<string>;
+}
+
+/** everything rolls, nothing is locked — the layer part of the whole-look roll */
+export const ALL_LAYER_PARTS: LayerRollOptions = {
+	inks: true,
+	channels: true,
+	angles: true,
+	overrides: true,
+	count: true,
+	penSets: false
+};
+
+// the override fields each lines row governs
+const ROW_OVERRIDES: Record<LinesDiceRow, LayerOverrideKey[]> = {
+	penWidthMm: ['penWidthMm'],
+	spacing: ['spacingMinMm', 'spacingMaxMm'],
+	threshold: ['thresholdLow', 'thresholdHigh'],
+	hatchGamma: ['inkGamma'],
+	inkBoost: ['inkBoost']
+};
+
+const lockedOverrideKeys = (lockedRows: ReadonlySet<string>): LayerOverrideKey[] =>
+	LINES_DICE_ROWS.filter((row) => lockedRows.has(row)).flatMap((row) => ROW_OVERRIDES[row]);
+
+/** a random built-in preset and its layer stack with freshly rolled angles */
+const rollPenSet = (rng: Rng, curves: RngProfile['curves']) => {
+	const presets = builtinPresets();
+	const preset = presets[Math.min(Math.floor(rng() * presets.length), presets.length - 1)];
+	const layers = preset.settings.layers.map((layer) => ({
+		...layer,
+		...randomAngles(rng, curves)
+	}));
+	return { preset, layers };
+};
+
+/**
+ * Roll the layer stack. `current.params` are the globals the per-layer
+ * overrides resolve against; `current.layers` is the stack being rolled.
+ * A layer that stays (same position) keeps its id, its enabled flag and
+ * every part the options leave alone; a part that is off draws nothing.
+ */
+export const rollLayers = (
+	current: Rstr2Settings,
+	rng: Rng = Math.random,
+	profile: RngProfile = defaultRngProfile(),
+	options: LayerRollOptions = ALL_LAYER_PARTS
+): LayerConfig[] => {
+	const lockedRows = options.lockedRows ?? NO_LOCKS;
+	const old = current.layers;
+
+	if (options.penSets) {
+		const { preset, layers } = rollPenSet(rng, profile.curves);
+		return layers.map((layer, i) => ({
+			...layer,
+			// the angles were drawn either way; off keeps the ones in place
+			...(!options.angles && old[i]
+				? { angleMin: old[i].angleMin, angleMax: old[i].angleMax }
+				: {}),
+			// the preset's pen width belongs to the pen set: it rides along on
+			// the layer, so the lines panel stays as it is — unless pen width
+			// is locked there, which keeps the roll off every pen width
+			penWidthMm: lockedRows.has('penWidthMm')
+				? (old[i]?.penWidthMm ?? null)
+				: (layer.penWidthMm ?? preset.settings.params.penWidthMm)
+		}));
+	}
+
+	const count = options.count
+		? // a profile curve can in principle roll fractions or zero — the stack
+			// needs a whole, positive layer count no matter what the curve says
+			Math.max(1, Math.round(sampleDistribution(profile.curves.layerCount, rng)))
+		: Math.max(1, old.length);
+	const kept = old.slice(0, count);
+
+	// pick a whole colour scheme first, then hand one ink to each layer, so
+	// the pens land on a deliberate harmony rather than random hues
+	const scheme =
+		options.inks || count > kept.length ? pickInkScheme(count, rng, profile.colors) : [];
+	// when the pens stay, only an added layer takes an ink: lead with the
+	// ones no kept layer already draws with
+	const inUse = new Set(kept.map((layer) => layer.color.toUpperCase()));
+	const spare = [
+		...scheme.filter((ink) => !inUse.has(ink.hex)),
+		...scheme.filter((ink) => inUse.has(ink.hex))
+	];
+	const inkFor = (i: number): InkColor => (options.inks ? scheme[i] : spare[i - kept.length]);
+
+	// channels that stay are taken up front, so an added layer never doubles one
+	const taken = new Set<LayerChannel>(options.channels ? [] : kept.map((layer) => layer.channel));
+	const lockedKeys = lockedOverrideKeys(lockedRows);
+
+	return Array.from({ length: count }, (_, i): LayerConfig => {
+		const layer: LayerConfig | undefined = kept[i];
+		// the layer is named after the pen that draws it, not the channel it reads
+		const pen =
+			options.inks || !layer
+				? { name: inkFor(i).name, color: inkFor(i).hex }
+				: { name: layer.name, color: layer.color };
+		const channel = options.channels || !layer ? rollChannel(rng, taken, profile) : layer.channel;
+		const angles =
+			options.angles || !layer
+				? randomAngles(rng, profile.curves)
+				: { angleMin: layer.angleMin, angleMax: layer.angleMax };
+		let overrides: Record<LayerOverrideKey, number | null>;
+		if (options.overrides) {
+			// per-layer overrides inherit (null) unless the profile gives a
+			// field a roll chance — see rolledOverrides
+			const keptFields = Object.fromEntries(
+				lockedKeys.map((key) => [key, layer ? layer[key] : null])
+			);
+			overrides = rolledOverrides(rng, profile, current.params, keptFields);
+		} else {
+			overrides = layer
+				? (Object.fromEntries(LAYER_OVERRIDE_KEYS.map((key) => [key, layer[key]])) as Record<
+						LayerOverrideKey,
+						number | null
+					>)
+				: inheritedOverrides();
+		}
+		return {
+			id: layer?.id ?? nextLayerId(),
+			...pen,
+			channel,
+			...angles,
+			...overrides,
+			enabled: layer?.enabled ?? true
+		};
+	});
+};
+
+// ─── the whole look ──────────────────────────────────────────────────────────
+
+/**
+ * Roll a whole look: segmentation, lines and a fresh layer stack in one go,
+ * drawing in that order. The studio's dice roll one section at a time; this
+ * is what the rng debug panel rolls. Adjust (image) parameters and the
+ * output size are kept from `current`.
  *
  * @param stickToPresets keep the ink + pen width combination of a random
  *   built-in preset (the ones that physically exist) and only roll the
@@ -343,57 +598,14 @@ export const randomizeSettings = (
 	rng: Rng = Math.random,
 	profile: RngProfile = defaultRngProfile()
 ): Rstr2Settings => {
-	const params: Rstr2Params = { ...current.params };
-	const curves = profile.curves;
-
-	params.algorithm = weightedPick(profile.algorithmWeights, rng);
-	params.resolution = sampleDistribution(curves.resolution, rng);
-	params.smoothing = sampleDistribution(curves.smoothing, rng);
-	params.tolerance = sampleDistribution(curves.tolerance, rng);
-	params.minRegionSize = sampleDistribution(curves.minRegionSize, rng);
-	params.slicCellSize = sampleDistribution(curves.slicCellSize, rng);
-	params.slicCompactness = sampleDistribution(curves.slicCompactness, rng);
-
-	params.penWidthMm = sampleDistribution(curves.penWidthMm, rng);
-	params.spacingMinMm = sampleDistribution(curves.spacingMinMm, rng);
-	params.spacingMaxMm = sampleDistribution(curves.spacingMaxMm, rng);
-	if (params.spacingMaxMm < params.spacingMinMm) {
-		[params.spacingMinMm, params.spacingMaxMm] = [params.spacingMaxMm, params.spacingMinMm];
-	}
-	params.hatchThresholdLow = sampleDistribution(curves.hatchThresholdLow, rng);
-	params.hatchThresholdHigh = sampleDistribution(curves.hatchThresholdHigh, rng);
-	// the shipped curves cannot cross, but a custom profile's can
-	if (params.hatchThresholdHigh < params.hatchThresholdLow) {
-		[params.hatchThresholdLow, params.hatchThresholdHigh] = [
-			params.hatchThresholdHigh,
-			params.hatchThresholdLow
-		];
-	}
-	params.hatchGamma = sampleDistribution(curves.hatchGamma, rng);
-	params.inkBoost = sampleDistribution(curves.inkBoost, rng);
-
-	let layers: LayerConfig[];
+	const params = rollLines(rollSegmentation(current.params, rng, profile), rng, profile);
 	if (stickToPresets) {
-		const presets = builtinPresets();
-		const preset = presets[Math.min(Math.floor(rng() * presets.length), presets.length - 1)];
-		// the preset's pen width is part of the physical combination — keep it
+		const { preset, layers } = rollPenSet(rng, profile.curves);
+		// a whole-look roll owns the lines too, so here the preset's pen width
+		// goes on the global and the layers stay verbatim
 		params.penWidthMm = preset.settings.params.penWidthMm;
-		layers = preset.settings.layers.map((layer) => ({
-			...layer,
-			...randomAngles(rng, curves)
-		}));
-	} else {
-		// a profile curve can in principle roll fractions or zero — the stack
-		// needs a whole, positive layer count no matter what the curve says
-		const count = Math.max(1, Math.round(sampleDistribution(curves.layerCount, rng)));
-		// pick a whole colour scheme first, then hand one ink to each layer, so
-		// the pens land on a deliberate harmony rather than random hues
-		const inks = pickInkScheme(count, rng, profile.colors);
-		const taken = new Set<LayerChannel>();
-		layers = Array.from({ length: count }, (_, i) =>
-			randomLayer(rng, taken, inks[i], profile, params)
-		);
+		return { params, layers };
 	}
-
-	return { params, layers };
+	// no layer carries over: the stack is rolled from scratch
+	return { params, layers: rollLayers({ params, layers: [] }, rng, profile) };
 };

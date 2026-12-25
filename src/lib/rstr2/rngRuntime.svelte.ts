@@ -1,10 +1,18 @@
-// Shared runtime state for the rng debug tool. The studio dice and the debug
-// panel both roll through here, so panel edits are exactly what the dice
-// rolls and every roll lands in the same log. Nothing persists unless the
+// Shared runtime state for the rng debug tool. The studio's section dice and
+// the debug panel both roll through here, so panel edits are exactly what the
+// dice roll and every roll lands in the same log. Nothing persists unless the
 // panel saves — a session that never opens the panel rolls the shipped
-// defaults through Math.random, byte-for-byte the old behavior.
+// defaults through Math.random.
 
-import { defaultRngProfile, randomizeSettings, type RngProfile } from './randomize';
+import {
+	defaultRngProfile,
+	randomizeSettings,
+	rollLayers,
+	rollLines,
+	rollSegmentation,
+	type LayerRollOptions,
+	type RngProfile
+} from './randomize';
 import {
 	defaultRngDebugSetup,
 	loadRngDebugSetup,
@@ -14,13 +22,21 @@ import {
 import { createRng, isSeeded, type Rng } from './rngSources';
 import type { Rstr2Settings } from './presets';
 
+/** a section with a dice of its own in the studio */
+export type RolledSection = 'segmentation' | 'lines' | 'layers';
+/** what a roll covered: one section's dice, or the debug panel's whole look */
+export type RollScope = RolledSection | 'look';
+
 export interface RollLogEntry {
 	id: number;
 	/** wall-clock label, hh:mm:ss */
 	at: string;
 	profileName: string;
 	sourceLabel: string;
+	scope: RollScope;
+	/** the layers came from a built-in pen set */
 	stickToPresets: boolean;
+	/** the full settings after the roll, whatever its scope */
 	settings: Rstr2Settings;
 }
 
@@ -95,10 +111,28 @@ const timeFormat = new Intl.DateTimeFormat(undefined, {
 	hour12: false
 });
 
+const logRoll = (
+	scope: RollScope,
+	profile: RngProfile,
+	stickToPresets: boolean,
+	settings: Rstr2Settings
+): void => {
+	rngDebug.log.unshift({
+		id: ++rollCounter,
+		at: timeFormat.format(Date.now()),
+		profileName: profile.name,
+		sourceLabel: sourceLabel(),
+		scope,
+		stickToPresets,
+		settings: JSON.parse(JSON.stringify(settings))
+	});
+	if (rngDebug.log.length > LOG_LIMIT) rngDebug.log.length = LOG_LIMIT;
+};
+
 /**
- * The dice: roll new settings along the active profile and source, and note
- * the outcome in the debug log. This is what the studio randomize button
- * calls — with the debug tool untouched it reduces to the plain shipped roll.
+ * Roll a whole look — segmentation, lines and layers at once — along the
+ * active profile and source, and note the outcome in the debug log. The
+ * debug panel's roll button; the studio itself rolls per section.
  */
 export const rollRandomSettings = (
 	current: Rstr2Settings,
@@ -107,14 +141,34 @@ export const rollRandomSettings = (
 	hydrateRngDebug();
 	const profile = activeRngProfile();
 	const settings = randomizeSettings(current, stickToPresets, activeRng(), profile);
-	rngDebug.log.unshift({
-		id: ++rollCounter,
-		at: timeFormat.format(Date.now()),
-		profileName: profile.name,
-		sourceLabel: sourceLabel(),
-		stickToPresets,
-		settings: JSON.parse(JSON.stringify(settings))
-	});
-	if (rngDebug.log.length > LOG_LIMIT) rngDebug.log.length = LOG_LIMIT;
+	logRoll('look', profile, stickToPresets, settings);
+	return settings;
+};
+
+/**
+ * One section's dice: roll that section of `current` along the active
+ * profile and source, leave the rest as it is, and note the outcome in the
+ * debug log. `lockedRows` are the rows locked in the panel; `layerOptions`
+ * is what the layers dice is set to roll.
+ */
+export const rollSectionSettings = (
+	current: Rstr2Settings,
+	section: RolledSection,
+	lockedRows: ReadonlySet<string>,
+	layerOptions: Omit<LayerRollOptions, 'lockedRows'>
+): Rstr2Settings => {
+	hydrateRngDebug();
+	const profile = activeRngProfile();
+	const rng = activeRng();
+	const settings: Rstr2Settings =
+		section === 'segmentation'
+			? { ...current, params: rollSegmentation(current.params, rng, profile, lockedRows) }
+			: section === 'lines'
+				? { ...current, params: rollLines(current.params, rng, profile, lockedRows) }
+				: {
+						...current,
+						layers: rollLayers(current, rng, profile, { ...layerOptions, lockedRows })
+					};
+	logRoll(section, profile, section === 'layers' && layerOptions.penSets, settings);
 	return settings;
 };

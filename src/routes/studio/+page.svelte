@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { flushSync, onMount, untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { replaceState } from '$app/navigation';
 	import { page } from '$app/state';
 	import { exampleById } from '$lib/rstr2/examples';
@@ -39,10 +40,36 @@
 	} from '$lib/rstr2/presets';
 	import { shippedDefaultRngProfileId } from '$lib/rstr2/rngBuiltinProfiles';
 	import {
+		activeRng,
 		activeRngProfile,
 		hydrateRngDebug,
-		rollRandomSettings
+		rollRandomSettings,
+		rollSectionSettings,
+		type RolledSection
 	} from '$lib/rstr2/rngRuntime.svelte';
+	import type { DiceRow } from '$lib/rstr2/randomize';
+	import {
+		BASELINE_STORAGE_KEY,
+		DEFAULT_LOCKS,
+		LAYER_DICE_PARTS,
+		LAYERS_DICE_STORAGE_KEY,
+		layersDiffer,
+		LOCKS_STORAGE_KEY,
+		parseLayersDiceConfig,
+		parseLocks,
+		parseStoredBaseline,
+		pushUndo,
+		resetSection,
+		sectionDiffers,
+		sectionValues,
+		serializeLocks,
+		undoTarget,
+		type DiceSection,
+		type LayerDicePart,
+		type LayersDiceConfig,
+		type ParamSection,
+		type UndoStep
+	} from '$lib/rstr2/sectionDice';
 	import { segmentGrid } from '$lib/rstr2/segmentation';
 	import { buildRegionGeometries } from '$lib/rstr2/regionTools';
 	import {
@@ -177,6 +204,8 @@
 	// On a fresh session (nothing persisted yet) we open on a random built-in
 	// preset — otherwise a returning session restores exactly what it left.
 	let initialPresetName = '';
+	// the stored baseline of a returning session, see `baseline` below
+	let storedBaseline: Rstr2Settings | null = null;
 	const loadInitialSettings = (): Rstr2Settings => {
 		if (typeof localStorage === 'undefined') {
 			return { params: defaultParams(), layers: defaultCmyLayers() };
@@ -189,13 +218,21 @@
 			initialPresetName = choice.name;
 			return choice.settings;
 		}
+		storedBaseline = parseStoredBaseline(localStorage.getItem(BASELINE_STORAGE_KEY));
 		return {
 			params: parseStoredParams(storedParams),
 			layers: parseStoredLayers(storedLayers) ?? defaultCmyLayers()
 		};
 	};
 
+	/** a plain deep copy — also unwraps $state proxies, which structuredClone refuses */
+	const plainCopy = <T,>(value: T): T => JSON.parse(JSON.stringify(value));
+
 	const initialSettings = loadInitialSettings();
+	// The baseline is where the current look started: the preset or settings
+	// file last applied, or — for a session that never applied one — what it
+	// opened on. The reset button of each section goes back to it.
+	let baseline: Rstr2Settings = $state.raw(storedBaseline ?? plainCopy(initialSettings));
 	const params: Rstr2Params = $state(initialSettings.params);
 	let layers: LayerConfig[] = $state(initialSettings.layers);
 
@@ -366,17 +403,17 @@
 	const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 
 	// Settings (params + layers) persist only once the user actually engages with
-	// the config — a manual edit, a preset pick, or an import. The random preset
-	// we open on (and any dice roll) stays ephemeral until then, so a plain
-	// refresh re-rolls instead of pinning the first random start. markSettingsEdited
+	// the config — a manual edit, a dice roll, a preset pick, or an import. The
+	// random preset we open on stays ephemeral until then, so a plain refresh
+	// re-rolls instead of pinning the first random start. markSettingsEdited
 	// flips this on; see the config panes' input/change handler and the mutators.
 	let persistSettings = $state(false);
 	const markSettingsEdited = () => (persistSettings = true);
 	const noteSettingsEdit = (event: Event) => {
 		const target = event.target as HTMLElement | null;
-		// file pickers (image/video/import) and the dice controls aren't config edits
+		// file pickers (image/video/import) and the dice's own options aren't config edits
 		if (target instanceof HTMLInputElement && target.type === 'file') return;
-		if (target?.closest?.('.randomize-row')) return;
+		if (target?.closest?.('.dice-config')) return;
 		markSettingsEdited();
 	};
 
@@ -390,6 +427,13 @@
 		const json = JSON.stringify(layers);
 		if (persistSettings && typeof localStorage !== 'undefined')
 			localStorage.setItem(LAYER_STORAGE_KEY, json);
+	});
+	// the baseline travels with the settings, so reset still knows where the
+	// look started after a reload
+	$effect(() => {
+		const json = JSON.stringify(baseline);
+		if (persistSettings && typeof localStorage !== 'undefined')
+			localStorage.setItem(BASELINE_STORAGE_KEY, json);
 	});
 	$effect(() => {
 		const json = JSON.stringify(video);
@@ -1989,13 +2033,11 @@
 	};
 
 	/** plain deep copy of the live (proxied) state, ready to store or export */
-	const currentSettings = (): Rstr2Settings => JSON.parse(JSON.stringify({ params, layers }));
+	const currentSettings = (): Rstr2Settings => plainCopy({ params, layers });
 
-	// Deep-clone on apply so later edits never mutate the stored preset. JSON
-	// round-trip rather than structuredClone: user presets are $state proxies,
-	// which structuredClone refuses to touch.
+	// Deep-clone on apply so later edits never mutate the stored preset.
 	const applySettings = (settings: Rstr2Settings) => {
-		const clone: Rstr2Settings = JSON.parse(JSON.stringify(settings));
+		const clone = plainCopy(settings);
 		// Output sizing is the user's own setup, not part of a look — presets,
 		// imports and dice rolls leave the width and the mask margin exactly
 		// where the user put them (stored values in old files are ignored).
@@ -2003,6 +2045,15 @@
 		clone.params.fitMarginMm = params.fitMarginMm;
 		Object.assign(params, clone.params);
 		layers = clone.layers;
+	};
+
+	/**
+	 * Apply settings as a new look: a preset, a settings file, an example.
+	 * They become the baseline every section's reset goes back to.
+	 */
+	const applyLook = (settings: Rstr2Settings) => {
+		applySettings(settings);
+		baseline = plainCopy(settings);
 	};
 
 	//***************************************************************
@@ -2024,7 +2075,7 @@
 		sampleOffered = true;
 		inputImage = example.src;
 		inputName = example.name;
-		applySettings(example.settings);
+		applyLook(example.settings);
 		selectedPreset = '';
 	}
 
@@ -2039,40 +2090,189 @@
 
 	const isUserPreset = $derived(userPresets.some((preset) => preset.name === selectedPreset));
 
-	// the dice — gaussian rolls by default, curves live in $lib/rstr2/randomize.ts;
-	// the rng debug tool (see below) can swap in a custom profile and source
-	let stickToPresets = $state(false);
+	//***************************************************************
+	// 								SECTION DICE, RESET, UNDO AND LOCKS
+	//***************************************************************
 
-	const randomize = () => {
-		applySettings(rollRandomSettings(currentSettings(), stickToPresets));
+	// Every settings section has its own controls in its title: a dice that
+	// rolls just that section, a reset back to the baseline, and an undo for
+	// the two. The rolls live in $lib/rstr2/randomize.ts (gaussian by default;
+	// the rng debug tool below can swap in a custom profile and source), the
+	// bookkeeping in $lib/rstr2/sectionDice.ts.
+
+	// Locked rows: the dice and reset leave them alone. Stored on their own,
+	// apart from the look — a lock is about the user's setup (the pen in the
+	// plotter), so presets and imports do not change it.
+	const lockedRows = new SvelteSet<string>(
+		typeof localStorage === 'undefined'
+			? DEFAULT_LOCKS
+			: parseLocks(localStorage.getItem(LOCKS_STORAGE_KEY))
+	);
+	const toggleLock = (row: DiceRow) => {
+		if (!lockedRows.delete(row)) lockedRows.add(row);
+		localStorage.setItem(LOCKS_STORAGE_KEY, serializeLocks(lockedRows));
+	};
+	const lockTitle = (row: DiceRow, tip: string) =>
+		lockedRows.has(row)
+			? `${tip} · locked: the dice and reset leave this alone. Click the name to unlock`
+			: `${tip} · click the name to lock: the dice and reset then leave this alone`;
+
+	// what the layers dice rolls; set in the little panel under its title
+	const layersDice: LayersDiceConfig = $state(
+		parseLayersDiceConfig(
+			typeof localStorage === 'undefined' ? null : localStorage.getItem(LAYERS_DICE_STORAGE_KEY)
+		)
+	);
+	let layersDiceOpen = $state(false);
+	const setLayersDice = (key: keyof LayersDiceConfig, on: boolean) => {
+		layersDice[key] = on;
+		localStorage.setItem(LAYERS_DICE_STORAGE_KEY, JSON.stringify(layersDice));
+	};
+	const LAYER_PART_LABELS: Record<LayerDicePart, { label: string; tip: string }> = {
+		inks: { label: 'inks', tip: 'the pens: a new ink colour for every layer' },
+		channels: { label: 'channels', tip: 'which image channel each layer reads' },
+		angles: { label: 'angles', tip: 'the hatch angle range of every layer' },
+		overrides: {
+			label: 'line overrides',
+			tip: 'per-layer pen width, spacing, threshold, gamma and boost. Rows locked under lines stay as they are'
+		},
+		count: { label: 'layer count', tip: 'how many layers there are' }
+	};
+	// a pen set is a whole built-in stack, so only its angles are left to choose
+	const layerPartApplies = (part: LayerDicePart) => !layersDice.penSets || part === 'angles';
+
+	// Undo steps per section, see pushUndo: a roll or reset can be stepped
+	// back until the section is edited by hand.
+	let paramUndo: Record<ParamSection, UndoStep<Partial<Rstr2Params>>[]> = $state.raw({
+		image: [],
+		segmentation: [],
+		lines: []
+	});
+	let layerUndo: UndoStep<LayerConfig[]>[] = $state.raw([]);
+
+	const canUndo: Record<DiceSection, boolean> = $derived({
+		image: undoTarget(paramUndo.image, sectionValues(params, 'image')) !== null,
+		segmentation:
+			undoTarget(paramUndo.segmentation, sectionValues(params, 'segmentation')) !== null,
+		lines: undoTarget(paramUndo.lines, sectionValues(params, 'lines')) !== null,
+		layers: undoTarget(layerUndo, layers) !== null
+	});
+	const canReset: Record<DiceSection, boolean> = $derived({
+		image: sectionDiffers(params, baseline.params, 'image', lockedRows),
+		segmentation: sectionDiffers(params, baseline.params, 'segmentation', lockedRows),
+		lines: sectionDiffers(params, baseline.params, 'lines', lockedRows),
+		layers: layersDiffer(layers, baseline.layers)
+	});
+
+	/** replace some of a section's values in one step that undo can take back */
+	const changeParamSection = (section: ParamSection, values: Partial<Rstr2Params>) => {
+		const before = sectionValues(params, section);
+		Object.assign(params, values);
+		paramUndo = {
+			...paramUndo,
+			[section]: pushUndo(paramUndo[section], before, sectionValues(params, section))
+		};
+		markSettingsEdited();
+	};
+
+	/** replace the layer stack in one step that undo can take back */
+	const changeLayers = (next: LayerConfig[]) => {
+		const before = plainCopy(layers);
+		layers = plainCopy(next);
+		layerUndo = pushUndo(layerUndo, before, plainCopy(next));
+		markSettingsEdited();
+	};
+
+	const rollSection = (section: RolledSection) => {
+		const rolled = rollSectionSettings(currentSettings(), section, lockedRows, layersDice);
+		if (section === 'layers') changeLayers(rolled.layers);
+		else changeParamSection(section, sectionValues(rolled.params, section));
+		// the look has left its preset: free the select to pick that one again
 		selectedPreset = '';
+	};
+
+	const resetSectionToBaseline = (section: DiceSection) => {
+		if (section === 'layers') changeLayers(baseline.layers);
+		else changeParamSection(section, resetSection(baseline.params, section, lockedRows));
+	};
+
+	const undoSection = (section: DiceSection) => {
+		if (section === 'layers') {
+			const target = undoTarget(layerUndo, layers);
+			if (!target) return;
+			layers = plainCopy(target);
+			layerUndo = layerUndo.slice(0, -1);
+		} else {
+			const target = undoTarget(paramUndo[section], sectionValues(params, section));
+			if (!target) return;
+			Object.assign(params, target);
+			paramUndo = { ...paramUndo, [section]: paramUndo[section].slice(0, -1) };
+		}
+		markSettingsEdited();
+	};
+
+	// the hand-drawn wobble has a dice of its own: a new pattern, any but the
+	// one in place. It counts as a step of the lines section for undo.
+	const rollWobbleSeed = () => {
+		const pick = 1 + Math.min(Math.floor(activeRng()() * 98), 97);
+		changeParamSection('lines', { wobbleSeed: pick >= params.wobbleSeed ? pick + 1 : pick });
 	};
 
 	// ─── rng debug tool (dev only) ───
 	// Dev builds always offer the chip; a production build needs ?rngdebug in
 	// the URL. The panel itself is lazy-loaded on first open so none of it
-	// lands in the regular bundle path.
+	// lands in the regular bundle path. It keeps the one roll the studio no
+	// longer has a button for (the whole look at once) and repeats the
+	// section dice, since the open panel covers the left pane.
 	const rngDebugForced =
 		typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('rngdebug');
 	const rngDebugAvailable = rngDebugForced || import.meta.env.DEV;
 	let rngDebugOpen = $state(rngDebugForced);
 	hydrateRngDebug();
 
-	const diceTitle = $derived.by(() => {
+	const rollWholeLook = (stickToPresets: boolean) => {
+		applySettings(rollRandomSettings(currentSettings(), stickToPresets));
+		selectedPreset = '';
+	};
+
+	// only flag a NON-default profile (a dev pick) — the shipped default,
+	// whichever profile the registry puts first, gets the plain tooltips
+	const profileNote = $derived.by(() => {
 		const profile = activeRngProfile();
-		// only flag a NON-default profile (a dev pick) — the shipped default,
-		// whichever profile the registry puts first, gets the plain tooltip
-		const suffix =
-			profile.id === shippedDefaultRngProfileId() ? '' : ` — rng profile: ${profile.name}`;
-		return `roll the dice — randomize all segmentation, lines and layer settings${suffix}`;
+		return profile.id === shippedDefaultRngProfileId() ? '' : ` — rng profile: ${profile.name}`;
 	});
+
+	const layersDiceTitle = $derived.by(() => {
+		if (layersDice.penSets) {
+			return `roll the layers: a built-in pen set${layersDice.angles ? ' with new angles' : ''}`;
+		}
+		const parts = LAYER_DICE_PARTS.filter((part) => layersDice[part]).map(
+			(part) => LAYER_PART_LABELS[part].label
+		);
+		return parts.length > 0
+			? `roll the layers: ${parts.join(', ')}`
+			: 'nothing to roll: pick what the dice may change with the button next to it';
+	});
+
+	const SECTION_TOOLS: Record<DiceSection, { name: string; dice: string }> = {
+		image: { name: 'image adjustments', dice: '' },
+		segmentation: {
+			name: 'segmentation',
+			dice: 'roll the segmentation settings. Locked rows stay as they are'
+		},
+		lines: {
+			name: 'lines',
+			dice: 'roll the line settings. Locked rows stay as they are; hand-drawn has its own dice'
+		},
+		layers: { name: 'layers', dice: '' }
+	};
 
 	const applySelectedPreset = () => {
 		const preset =
 			BUILTIN_PRESETS.find((entry) => entry.name === selectedPreset) ??
 			userPresets.find((entry) => entry.name === selectedPreset);
 		if (preset) {
-			applySettings(preset.settings);
+			applyLook(preset.settings);
 			markSettingsEdited();
 		}
 	};
@@ -2088,6 +2288,8 @@
 		const index = userPresets.findIndex((entry) => entry.name === name);
 		if (index >= 0) userPresets[index] = preset;
 		else userPresets.push(preset);
+		// the look is this preset now, so that is what reset goes back to
+		baseline = plainCopy(preset.settings);
 		selectedPreset = name;
 		presetName = '';
 		markSettingsEdited();
@@ -2121,7 +2323,7 @@
 				notice(`could not read ${file.name} — not an RSTR settings file?`);
 				return;
 			}
-			applySettings(settings);
+			applyLook(settings);
 			selectedPreset = '';
 			markSettingsEdited();
 			notice(`imported ${file.name}`);
@@ -2778,6 +2980,21 @@
 		}
 	];
 
+	const ALGORITHM_TIP =
+		'segmentation strategy — watershed follows tonal basins, posterize bands intensities, k-means clusters them, SLIC carves compact superpixels';
+
+	const PEN_SETS_TIP =
+		'take inks, channels and pen width from a built-in preset: the pen sets that physically exist, so the result can actually be plotted. The pen width goes on the layers, unless pen width is locked under lines';
+
+	// stroke icons of the section tools, on a 16 × 16 grid
+	const ICON_UNDO = ['M5.6 3.4 2.6 6.4l3 3', 'M2.9 6.4h6.3a3.6 3.6 0 0 1 0 7.2H7'];
+	const ICON_RESET = ['M3 8a5 5 0 1 0 1.6-3.7', 'M3 2.4v2.6h2.6'];
+	const ICON_TUNE = [
+		'M2 5h6.4M12.6 5H14M2 11h1.4M7.6 11H14',
+		'M12.4 5a1.9 1.9 0 1 1-3.8 0 1.9 1.9 0 0 1 3.8 0Z',
+		'M7.4 11a1.9 1.9 0 1 1-3.8 0 1.9 1.9 0 0 1 3.8 0Z'
+	];
+
 	const HAND_DRAWN_TIP =
 		'swap the perfectly straight hatch lines for organic, hand-drawn-looking ones — off keeps the classic ruler-straight output untouched';
 
@@ -2933,6 +3150,154 @@
 	<title>RSTR studio — turn your images into unique art</title>
 </svelte:head>
 
+<!-- the section tools: undo, reset, (layers: dice options) and the dice -->
+{#snippet diceIcon()}
+	<svg viewBox="0 0 16 16" aria-hidden="true">
+		<rect
+			x="1.5"
+			y="1.5"
+			width="13"
+			height="13"
+			rx="2.5"
+			fill="none"
+			stroke="currentColor"
+			stroke-width="1.4"
+		/>
+		<circle cx="5.2" cy="5.2" r="1.15" fill="currentColor" />
+		<circle cx="10.8" cy="5.2" r="1.15" fill="currentColor" />
+		<circle cx="8" cy="8" r="1.15" fill="currentColor" />
+		<circle cx="5.2" cy="10.8" r="1.15" fill="currentColor" />
+		<circle cx="10.8" cy="10.8" r="1.15" fill="currentColor" />
+	</svg>
+{/snippet}
+
+{#snippet strokeIcon(paths: string[])}
+	<svg
+		viewBox="0 0 16 16"
+		aria-hidden="true"
+		fill="none"
+		stroke="currentColor"
+		stroke-width="1.5"
+		stroke-linecap="round"
+		stroke-linejoin="round"
+	>
+		{#each paths as d (d)}
+			<path {d} />
+		{/each}
+	</svg>
+{/snippet}
+
+{#snippet sectionTools(section: DiceSection)}
+	{@const tool = SECTION_TOOLS[section]}
+	<span class="group-tools">
+		{#if canUndo[section]}
+			<button
+				class="tool-btn"
+				onclick={() => undoSection(section)}
+				title={`undo the last roll or reset of the ${tool.name}`}
+				aria-label={`undo the last roll or reset of the ${tool.name}`}
+			>
+				{@render strokeIcon(ICON_UNDO)}
+			</button>
+		{/if}
+		{#if canReset[section]}
+			<button
+				class="tool-btn"
+				onclick={() => resetSectionToBaseline(section)}
+				title={`reset the ${tool.name} to where this look started: the preset or settings file last applied${
+					section === 'segmentation' || section === 'lines' ? '. Locked rows stay as they are' : ''
+				}`}
+				aria-label={`reset the ${tool.name}`}
+			>
+				{@render strokeIcon(ICON_RESET)}
+			</button>
+		{/if}
+		{#if section === 'layers'}
+			<button
+				class="tool-btn"
+				class:open={layersDiceOpen}
+				onclick={() => (layersDiceOpen = !layersDiceOpen)}
+				aria-expanded={layersDiceOpen}
+				title="choose what the layers dice may change"
+				aria-label="layers dice options"
+			>
+				{@render strokeIcon(ICON_TUNE)}
+			</button>
+			<button
+				class="tool-btn dice"
+				onclick={() => rollSection('layers')}
+				title={layersDiceTitle + profileNote}
+				aria-label="roll the layers"
+			>
+				{@render diceIcon()}
+			</button>
+		{:else if section !== 'image'}
+			<button
+				class="tool-btn dice"
+				onclick={() => rollSection(section)}
+				title={tool.dice + profileNote}
+				aria-label={`roll the ${tool.name} settings`}
+			>
+				{@render diceIcon()}
+			</button>
+		{/if}
+	</span>
+{/snippet}
+
+<!-- a row's name doubles as its lock: click it and the dice and reset skip the row -->
+{#snippet lockLabel(row: DiceRow, label: string, tip: string)}
+	{@const locked = lockedRows.has(row)}
+	<button
+		class="row-label"
+		class:locked
+		onclick={() => toggleLock(row)}
+		aria-pressed={locked}
+		aria-label={`lock ${label}`}
+		title={lockTitle(row, tip)}
+	>
+		<svg
+			class="lock-glyph"
+			viewBox="0 0 16 16"
+			aria-hidden="true"
+			fill="none"
+			stroke="currentColor"
+			stroke-width="1.9"
+			stroke-linecap="round"
+			stroke-linejoin="round"
+		>
+			<rect x="3" y="7.5" width="10" height="7" rx="1.5" fill={locked ? 'currentColor' : 'none'} />
+			<path d={locked ? 'M5.2 7.5V5a2.8 2.8 0 0 1 5.6 0v2.5' : 'M5.2 7.5V5a2.8 2.8 0 0 1 5.4-1'} />
+		</svg>{label}
+	</button>
+{/snippet}
+
+{#snippet sliderInputs(slider: SliderDef)}
+	<input
+		type="range"
+		min={slider.min}
+		max={slider.max}
+		step={slider.step}
+		bind:value={params[slider.id]}
+		use:inkRange={params[slider.id]}
+		aria-label={slider.label}
+	/>
+	<input
+		type="number"
+		min={slider.min}
+		max={slider.max}
+		step={slider.step}
+		bind:value={params[slider.id]}
+		aria-label={slider.label}
+	/>
+{/snippet}
+
+{#snippet lockableSlider(slider: SliderDef)}
+	<div class="slider-row" title={slider.tip}>
+		{@render lockLabel(slider.id as DiceRow, slider.label, slider.tip)}
+		{@render sliderInputs(slider)}
+	</div>
+{/snippet}
+
 <div class="app">
 	<TopBar active="studio" sub="STUDIO" tagline="raster images to plottable svg" />
 
@@ -2942,7 +3307,10 @@
 		-------------------------------------------------------------->
 		<aside class="pane left" oninput={noteSettingsEdit} onchange={noteSettingsEdit}>
 			<section class="panel-group">
-				<div class="group-title">image</div>
+				<div class="group-head">
+					<div class="group-title">image</div>
+					{@render sectionTools('image')}
+				</div>
 				<div class="image-picker">
 					<button
 						class="thumb current"
@@ -2969,26 +3337,6 @@
 						title="pick an image or video from your device — it never leaves the browser (ordering a plot sends only the drawn lines, never the image)"
 					>
 						browse image / video<span class="browse-sub">or drop one on the render</span>
-					</button>
-					<button class="dice-btn" onclick={randomize} title={diceTitle}>
-						<svg viewBox="0 0 16 16" aria-hidden="true">
-							<rect
-								x="0.5"
-								y="0.5"
-								width="15"
-								height="15"
-								rx="2"
-								fill="#fff"
-								stroke="currentColor"
-								stroke-width="1"
-								vector-effect="non-scaling-stroke"
-							/>
-							<circle cx="4.9" cy="4.9" r="1.15" fill="currentColor" />
-							<circle cx="11.1" cy="4.9" r="1.15" fill="currentColor" />
-							<circle cx="8" cy="8" r="1.15" fill="currentColor" />
-							<circle cx="4.9" cy="11.1" r="1.15" fill="currentColor" />
-							<circle cx="11.1" cy="11.1" r="1.15" fill="currentColor" />
-						</svg>
 					</button>
 				</div>
 				{#if videoSrc}
@@ -3104,72 +3452,42 @@
 			{/if}
 
 			<section class="panel-group">
-				<div class="group-title">segmentation</div>
-				<label
-					class="select-row"
-					title="segmentation strategy — watershed follows tonal basins, posterize bands intensities, k-means clusters them, SLIC carves compact superpixels"
-				>
-					<span>algorithm</span>
-					<select bind:value={params.algorithm}>
+				<div class="group-head">
+					<div class="group-title">segmentation</div>
+					{@render sectionTools('segmentation')}
+				</div>
+				<div class="select-row" title={ALGORITHM_TIP}>
+					{@render lockLabel('algorithm', 'algorithm', ALGORITHM_TIP)}
+					<select bind:value={params.algorithm} aria-label="algorithm">
 						<option value="watershed">Watershed</option>
 						<option value="posterize">Posterize</option>
 						<option value="kmeans">K-means</option>
 						<option value="slic">SLIC superpixels</option>
 					</select>
-				</label>
+				</div>
 				{#each segmentationSliders as slider (slider.id)}
-					<label class="slider-row" title={slider.tip}>
-						<span>{slider.label}</span>
-						<input
-							type="range"
-							min={slider.min}
-							max={slider.max}
-							step={slider.step}
-							bind:value={params[slider.id]}
-							use:inkRange={params[slider.id]}
-						/>
-						<input
-							type="number"
-							min={slider.min}
-							max={slider.max}
-							step={slider.step}
-							bind:value={params[slider.id]}
-						/>
-					</label>
+					{@render lockableSlider(slider)}
 				{/each}
 			</section>
 
 			<section class="panel-group">
-				<div class="group-title">lines</div>
+				<div class="group-head">
+					<div class="group-title">lines</div>
+					{@render sectionTools('lines')}
+				</div>
 				{#each LINE_SLIDERS as slider (slider.id)}
-					<label class="slider-row" title={slider.tip}>
-						<span>{slider.label}</span>
-						<input
-							type="range"
-							min={slider.min}
-							max={slider.max}
-							step={slider.step}
-							bind:value={params[slider.id]}
-							use:inkRange={params[slider.id]}
-						/>
-						<input
-							type="number"
-							min={slider.min}
-							max={slider.max}
-							step={slider.step}
-							bind:value={params[slider.id]}
-						/>
-					</label>
+					{@render lockableSlider(slider)}
 				{/each}
 				<div class="spacing-control" title={THRESHOLD_TIP}>
 					<div class="spacing-head">
-						<span>ink threshold</span>
+						{@render lockLabel('threshold', 'ink threshold', THRESHOLD_TIP)}
 						<input
 							type="number"
 							min="0"
 							max="1"
 							step="0.01"
 							bind:value={params.hatchThresholdLow}
+							aria-label="ink threshold, low cut"
 							title="regions with less ink are left empty — the band's high-pass cut"
 						/>
 						<span class="spacing-dash">–</span>
@@ -3179,6 +3497,7 @@
 							max="1"
 							step="0.01"
 							bind:value={params.hatchThresholdHigh}
+							aria-label="ink threshold, high cut"
 							title="regions with more ink are left empty — the band's low-pass cut (1 = no cut)"
 						/>
 					</div>
@@ -3190,6 +3509,7 @@
 							max="1"
 							step="0.01"
 							bind:value={params.hatchThresholdLow}
+							aria-label="ink threshold, low cut"
 						/>
 						<input
 							bind:this={thresholdHighEl}
@@ -3198,18 +3518,20 @@
 							max="1"
 							step="0.01"
 							bind:value={params.hatchThresholdHigh}
+							aria-label="ink threshold, high cut"
 						/>
 					</div>
 				</div>
 				<div class="spacing-control" title={SPACING_TIP}>
 					<div class="spacing-head">
-						<span>spacing (mm)</span>
+						{@render lockLabel('spacing', 'spacing (mm)', SPACING_TIP)}
 						<input
 							type="number"
 							min="0.05"
 							max="10"
 							step="0.05"
 							bind:value={params.spacingMinMm}
+							aria-label="densest spacing (mm)"
 							title="densest allowed line spacing (mm)"
 						/>
 						<span class="spacing-dash">–</span>
@@ -3219,6 +3541,7 @@
 							max="10"
 							step="0.05"
 							bind:value={params.spacingMaxMm}
+							aria-label="sparsest spacing (mm)"
 							title="sparsest line spacing before a region stays empty-ish (mm)"
 						/>
 					</div>
@@ -3230,6 +3553,7 @@
 							max="10"
 							step="0.05"
 							bind:value={params.spacingMinMm}
+							aria-label="densest spacing (mm)"
 						/>
 						<input
 							bind:this={spacingMaxEl}
@@ -3238,6 +3562,7 @@
 							max="10"
 							step="0.05"
 							bind:value={params.spacingMaxMm}
+							aria-label="sparsest spacing (mm)"
 						/>
 					</div>
 				</div>
@@ -3247,24 +3572,28 @@
 				</label>
 				{#if params.handDrawn}
 					{#each HAND_DRAWN_SLIDERS as slider (slider.id)}
-						<label class="slider-row" title={slider.tip}>
-							<span>{slider.label}</span>
-							<input
-								type="range"
-								min={slider.min}
-								max={slider.max}
-								step={slider.step}
-								bind:value={params[slider.id]}
-								use:inkRange={params[slider.id]}
-							/>
-							<input
-								type="number"
-								min={slider.min}
-								max={slider.max}
-								step={slider.step}
-								bind:value={params[slider.id]}
-							/>
-						</label>
+						{#if slider.id === 'wobbleSeed'}
+							<!-- a pattern number means nothing by itself: roll it -->
+							<div class="slider-row" title={slider.tip}>
+								<span class="label-with-dice">
+									{slider.label}
+									<button
+										class="tool-btn dice mini"
+										onclick={rollWobbleSeed}
+										title="roll a new wobble pattern"
+										aria-label="roll a new wobble pattern"
+									>
+										{@render diceIcon()}
+									</button>
+								</span>
+								{@render sliderInputs(slider)}
+							</div>
+						{:else}
+							<label class="slider-row" title={slider.tip}>
+								<span>{slider.label}</span>
+								{@render sliderInputs(slider)}
+							</label>
+						{/if}
 					{/each}
 				{/if}
 			</section>
@@ -3490,35 +3819,6 @@
 		<aside class="pane right" oninput={noteSettingsEdit} onchange={noteSettingsEdit}>
 			<section class="panel-group">
 				<div class="group-title">presets</div>
-				<div class="randomize-row">
-					<button class="randomize-btn" onclick={randomize} title={diceTitle}>
-						<svg viewBox="0 0 16 16" aria-hidden="true">
-							<rect
-								x="1.5"
-								y="1.5"
-								width="13"
-								height="13"
-								rx="2.5"
-								fill="none"
-								stroke="currentColor"
-								stroke-width="1.4"
-							/>
-							<circle cx="5.2" cy="5.2" r="1.15" fill="currentColor" />
-							<circle cx="10.8" cy="5.2" r="1.15" fill="currentColor" />
-							<circle cx="8" cy="8" r="1.15" fill="currentColor" />
-							<circle cx="5.2" cy="10.8" r="1.15" fill="currentColor" />
-							<circle cx="10.8" cy="10.8" r="1.15" fill="currentColor" />
-						</svg>
-						randomize
-					</button>
-					<label
-						class="randomize-stick"
-						title="limit the roll to built-in presets — the ink + pen width combinations that physically exist, so the result can actually be plotted; spacings and angles still randomize"
-					>
-						<input type="checkbox" bind:checked={stickToPresets} />
-						stick to built-in presets
-					</label>
-				</div>
 				<div class="preset-row">
 					<select
 						bind:value={selectedPreset}
@@ -3579,7 +3879,42 @@
 			</section>
 
 			<section class="panel-group">
-				<div class="group-title">layers · one per pen</div>
+				<div class="group-head">
+					<div class="group-title">layers <span class="group-sub">· one per pen</span></div>
+					{@render sectionTools('layers')}
+				</div>
+				{#if layersDiceOpen}
+					<div class="dice-config" role="group" aria-label="what the layers dice changes">
+						<div class="dice-config-title">the dice changes</div>
+						<div class="dice-chips">
+							{#each LAYER_DICE_PARTS as part (part)}
+								<label
+									class="dice-chip"
+									class:off={!layerPartApplies(part)}
+									title={layerPartApplies(part)
+										? LAYER_PART_LABELS[part].tip
+										: 'a pen set comes as a whole, so this is not rolled'}
+								>
+									<input
+										type="checkbox"
+										checked={layersDice[part]}
+										disabled={!layerPartApplies(part)}
+										onchange={(event) => setLayersDice(part, event.currentTarget.checked)}
+									/>
+									{LAYER_PART_LABELS[part].label}
+								</label>
+							{/each}
+						</div>
+						<label class="dice-config-check" title={PEN_SETS_TIP}>
+							<input
+								type="checkbox"
+								checked={layersDice.penSets}
+								onchange={(event) => setLayersDice('penSets', event.currentTarget.checked)}
+							/>
+							only pen sets that exist
+						</label>
+					</div>
+				{/if}
 				{#each layers as layer, index (layer.id)}
 					<div class="layer-card" class:disabled={!layer.enabled}>
 						<div class="layer-row">
@@ -4340,7 +4675,8 @@
 			{#await import('$lib/components/rngdebug/RngDebugPanel.svelte') then Panel}
 				<Panel.default
 					onclose={() => (rngDebugOpen = false)}
-					onroll={randomize}
+					onroll={rollWholeLook}
+					onrollsection={rollSection}
 					onapplysettings={(settings) => {
 						applySettings(settings);
 						selectedPreset = '';
@@ -4476,6 +4812,216 @@
 		font-size: 0.72rem;
 		text-transform: uppercase;
 		letter-spacing: 0.08em;
+	}
+
+	/* ------------------------------------------------- section tools */
+
+	/* a section title with its tools (undo, reset, dice) on the right */
+	.group-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.4rem;
+		/* the tools come and go: the title row keeps their height either way */
+		min-height: 1.25rem;
+	}
+
+	/* the title gives way to the tools, never the other way round */
+	.group-head .group-title {
+		min-width: 0;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.group-sub {
+		font-family: 'mono-light', monospace;
+		font-size: 0.66rem;
+		letter-spacing: 0.04em;
+		color: var(--muted);
+	}
+
+	.group-tools {
+		display: flex;
+		align-items: center;
+		gap: 0.1rem;
+		flex-shrink: 0;
+	}
+
+	.tool-btn {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		width: 1.25rem;
+		height: 1.25rem;
+		flex-shrink: 0;
+		padding: 0;
+		border: none;
+		border-radius: 4px;
+		background: none;
+		color: var(--muted);
+		cursor: pointer;
+	}
+
+	.tool-btn.dice,
+	.tool-btn:hover,
+	.tool-btn.open {
+		color: var(--ink);
+	}
+
+	.tool-btn.open {
+		background: var(--muted-light);
+	}
+
+	.tool-btn svg {
+		width: 14px;
+		height: 14px;
+	}
+
+	/* a dice inside a row's label cell (hand-drawn variation) */
+	.label-with-dice {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.2rem;
+	}
+
+	.tool-btn.mini svg {
+		width: 12px;
+		height: 12px;
+	}
+
+	/* a lockable row's name: a button that toggles the lock. The padlock sits
+	   in the pane's left gutter so the names keep their column. */
+	.row-label {
+		position: relative;
+		min-width: 0;
+		padding: 0;
+		border: none;
+		background: none;
+		color: var(--muted);
+		text-align: left;
+		line-height: inherit;
+		cursor: pointer;
+	}
+
+	/* .app button sets the bold face and a hover fill on every button */
+	.app .row-label {
+		font-family: 'mono-light', monospace !important;
+		font-size: 0.68rem !important;
+	}
+
+	.app .row-label:hover:not(:disabled) {
+		background: none !important;
+		color: var(--ink);
+	}
+
+	.app .row-label:active:not(:disabled) {
+		transform: none;
+	}
+
+	.row-label.locked {
+		color: var(--ink);
+	}
+
+	.lock-glyph {
+		position: absolute;
+		left: -0.66rem;
+		top: 50%;
+		width: 0.56rem;
+		height: 0.56rem;
+		transform: translateY(-50%);
+		opacity: 0;
+	}
+
+	.row-label:hover .lock-glyph,
+	.row-label:focus-visible .lock-glyph {
+		opacity: 0.5;
+	}
+
+	.row-label.locked .lock-glyph {
+		opacity: 1;
+	}
+
+	/* no hover to reveal it on touch: keep the open padlock faintly in view */
+	@media (hover: none) {
+		.row-label:not(.locked) .lock-glyph {
+			opacity: 0.3;
+		}
+	}
+
+	/* what the layers dice may change — opens under the section title */
+	.dice-config {
+		display: flex;
+		flex-direction: column;
+		gap: 0.35rem;
+		padding: 0.45rem 0.5rem;
+		border: 1px solid var(--border);
+		border-radius: 6px;
+		background: #fff;
+	}
+
+	.dice-config-title {
+		font-size: 0.66rem;
+		color: var(--muted);
+	}
+
+	.dice-chips {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.25rem;
+	}
+
+	.dice-chip {
+		position: relative;
+		padding: 0.08rem 0.45rem;
+		border: 1px solid var(--border);
+		border-radius: 999px;
+		background: #fff;
+		color: var(--muted);
+		font-size: 0.66rem;
+		cursor: pointer;
+		user-select: none;
+	}
+
+	/* the checkbox carries state and keyboard focus; the pill is its face */
+	.dice-chip input {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		margin: 0;
+		opacity: 0;
+		pointer-events: none;
+	}
+
+	.dice-chip:has(input:checked) {
+		border-color: var(--ink);
+		background: var(--ink);
+		color: #fff;
+	}
+
+	.dice-chip:has(input:focus-visible) {
+		outline: var(--muted) dashed 1px;
+		outline-offset: 1px;
+	}
+
+	/* not in play (a pen set is rolled whole): shown unticked whatever it holds */
+	.dice-chip.off {
+		border-color: var(--border);
+		background: #fff;
+		color: var(--muted);
+		opacity: 0.4;
+		cursor: default;
+	}
+
+	.dice-config-check {
+		display: flex;
+		align-items: center;
+		gap: 0.3rem;
+		font-size: 0.66rem;
+		color: var(--muted);
+		cursor: pointer;
+		line-height: 1.25;
 	}
 
 	/* ------------------------------------------------- stage */
@@ -4898,34 +5444,6 @@
 		font-weight: normal;
 	}
 
-	/* secondary dice — same roll as the presets pane; mobile-only (enabled in
-	   the responsive block below), on desktop the presets pane is in view.
-	   The dice glyph IS the button: no box of its own, the svg fills the
-	   thumb-sized square. */
-	.dice-btn {
-		width: 64px;
-		flex-shrink: 0;
-		border: none;
-		background: none;
-		cursor: pointer;
-		color: var(--ink);
-		display: none;
-		align-items: center;
-		justify-content: center;
-		padding: 0;
-	}
-
-	/* the app-wide hover rule paints the button box — keep the dice's box
-	   invisible, the svg face is the visual */
-	.app .dice-btn:hover:not(:disabled) {
-		background: none !important;
-	}
-
-	.dice-btn svg {
-		width: 100%;
-		height: 100%;
-	}
-
 	/* ------------------------------------------------- controls */
 
 	.slider-row {
@@ -4975,8 +5493,7 @@
 		color: var(--muted);
 	}
 
-	.select-row > span {
-		font-size: 0.68rem;
+	.select-row > .row-label {
 		width: 6rem;
 		flex-shrink: 0;
 	}
@@ -5092,42 +5609,6 @@
 		padding: 0.25rem 0.6rem;
 		cursor: pointer;
 		box-shadow: 0 2px 8px rgba(26, 32, 44, 0.14);
-	}
-
-	/* ------------------------------------------------- randomize */
-
-	.randomize-row {
-		display: flex;
-		align-items: center;
-		gap: 0.5rem;
-	}
-
-	.randomize-btn {
-		display: flex;
-		align-items: center;
-		gap: 0.35rem;
-		padding: 0.3rem 0.6rem;
-		border: 1px solid var(--border);
-		border-radius: 6px;
-		background: #fff;
-		color: var(--ink);
-		cursor: pointer;
-		flex-shrink: 0;
-	}
-
-	.randomize-btn svg {
-		width: 15px;
-		height: 15px;
-	}
-
-	.randomize-stick {
-		display: flex;
-		align-items: center;
-		gap: 0.3rem;
-		font-size: 0.66rem;
-		color: var(--muted);
-		cursor: pointer;
-		line-height: 1.25;
 	}
 
 	/* ------------------------------------------------- presets */
@@ -6021,10 +6502,34 @@
 			overflow-y: auto;
 		}
 
-		/* the presets pane (and its dice) sits far below the fold here — show
-		   the secondary dice next to the image controls */
-		.dice-btn {
-			display: flex;
+		/* finger-sized section tools */
+		.group-head {
+			min-height: 2rem;
+		}
+
+		.tool-btn {
+			width: 2rem;
+			height: 2rem;
+		}
+
+		.tool-btn svg {
+			width: 18px;
+			height: 18px;
+		}
+
+		.tool-btn.mini {
+			width: 1.6rem;
+			height: 1.6rem;
+		}
+
+		.tool-btn.mini svg {
+			width: 15px;
+			height: 15px;
+		}
+
+		.dice-chip {
+			padding: 0.3rem 0.65rem;
+			font-size: 0.74rem;
 		}
 
 		/* The render stays pinned at the top while the control panes scroll

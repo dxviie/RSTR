@@ -30,7 +30,10 @@
 		hydrateRngDebug,
 		persistRngDebug,
 		restartRngSequence,
-		rngDebug
+		rngDebug,
+		type RolledSection,
+		type RollLogEntry,
+		type RollScope
 	} from '$lib/rstr2/rngRuntime.svelte';
 	import { CHANNEL_LABELS, type LayerChannel, type LayerConfig } from '$lib/rstr2/layers';
 	import type { Rstr2Settings } from '$lib/rstr2/presets';
@@ -38,14 +41,34 @@
 	const {
 		onclose,
 		onroll,
+		onrollsection,
 		onapplysettings
 	}: {
 		onclose: () => void;
-		onroll: () => void;
+		/** roll the whole look at once — only this panel does */
+		onroll: (stickToPresets: boolean) => void;
+		/** one of the studio's own section dice, which this panel covers */
+		onrollsection: (section: RolledSection) => void;
 		onapplysettings: (settings: Rstr2Settings) => void;
 	} = $props();
 
 	hydrateRngDebug();
+
+	// the whole-look roll's own option; the studio's layers dice has its twin
+	let stickToPresets = $state(false);
+
+	const ROLLED_SECTIONS: RolledSection[] = ['segmentation', 'lines', 'layers'];
+
+	const SCOPE_LABELS: Record<RollScope, string> = {
+		look: 'whole look',
+		segmentation: 'segmentation dice',
+		lines: 'lines dice',
+		layers: 'layers dice'
+	};
+	const rollMeta = (entry: RollLogEntry) =>
+		`${SCOPE_LABELS[entry.scope]} · ${entry.profileName} · ${entry.sourceLabel}${
+			entry.stickToPresets ? ' · built-in pen set' : ''
+		}`;
 
 	const profile = $derived(activeRngProfile());
 	const locked = $derived(isBuiltinRngProfileId(profile.id));
@@ -366,13 +389,32 @@
 			<div class="s-title">roll</div>
 			<button
 				class="roll-btn"
-				onclick={onroll}
-				title="roll the studio dice with the active profile and source"
+				onclick={() => onroll(stickToPresets)}
+				title="roll segmentation, lines and layers in one go with the active profile and source"
 			>
-				🎲 roll &amp; apply
+				🎲 roll the whole look &amp; apply
 			</button>
+			<label
+				class="roll-option"
+				title="take inks, channels and pen width from a random built-in preset; spacings and angles still roll"
+			>
+				<input type="checkbox" bind:checked={stickToPresets} />
+				stick to built-in presets
+			</label>
+			<div class="roll-sections">
+				<span>or one section</span>
+				{#each ROLLED_SECTIONS as section (section)}
+					<button
+						onclick={() => onrollsection(section)}
+						title={`the studio's ${section} dice: it honours the locked rows and the layers dice options`}
+					>
+						{section}
+					</button>
+				{/each}
+			</div>
 			<div class="hint">
-				same as the dice in the presets panel — honours its “stick to built-in presets” toggle
+				the studio itself only rolls one section at a time, from the dice in each section title.
+				Every roll uses this profile and source and lands in the log below.
 			</div>
 			{#if rngDebug.log.length > 0}
 				<div class="log">
@@ -381,11 +423,7 @@
 							<summary>
 								<span class="log-id">#{entry.id}</span>
 								<span class="log-at">{entry.at}</span>
-								<span
-									class="log-sum"
-									title={`${entry.profileName} · ${entry.sourceLabel}${entry.stickToPresets ? ' · stick to presets' : ''}`}
-									>{rollSummary(entry.settings)}</span
-								>
+								<span class="log-sum" title={rollMeta(entry)}>{rollSummary(entry.settings)}</span>
 								<button
 									class="log-apply"
 									title="re-apply this roll's settings"
@@ -396,11 +434,7 @@
 								>
 							</summary>
 							<div class="log-detail">
-								<div class="log-meta">
-									{entry.profileName} · {entry.sourceLabel}{entry.stickToPresets
-										? ' · stick to presets'
-										: ''}
-								</div>
+								<div class="log-meta">{rollMeta(entry)}</div>
 								<table>
 									<tbody>
 										{#each ROLLED_PARAM_KEYS as key (key)}
@@ -685,6 +719,31 @@
 	button:disabled {
 		opacity: 0.45;
 		cursor: default;
+	}
+
+	.roll-sections {
+		display: flex;
+		align-items: center;
+		gap: 0.3rem;
+		font-size: 0.64rem;
+		color: var(--muted, #60739f);
+	}
+
+	.roll-sections button {
+		padding: 0.2rem 0.45rem;
+		border: 1px solid var(--border, #e1e4e8);
+		border-radius: 4px;
+		background: #fff;
+		cursor: pointer;
+	}
+
+	.roll-option {
+		display: flex;
+		align-items: center;
+		gap: 0.3rem;
+		font-size: 0.64rem;
+		color: var(--muted, #60739f);
+		cursor: pointer;
 	}
 
 	.hint {
