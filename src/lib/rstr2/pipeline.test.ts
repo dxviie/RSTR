@@ -1,0 +1,165 @@
+import { describe, expect, it } from 'vitest';
+import { computeCellGrid } from './grid';
+import { defaultCmyLayers, type LayerConfig } from './layers';
+import { defaultParams } from './params';
+import {
+	adjustGrid,
+	angleForRegion,
+	effectiveHatch,
+	hatchLayer,
+	marginClip,
+	renderFrame,
+	segmentLayer,
+	toExportLayer,
+	wobbleOptions
+} from './pipeline';
+
+/** a w×h test picture: a dark disc on a diagonal color gradient */
+const testPixels = (w: number, h: number): Uint8ClampedArray => {
+	const px = new Uint8ClampedArray(w * h * 4);
+	for (let y = 0; y < h; y++) {
+		for (let x = 0; x < w; x++) {
+			const p = (y * w + x) * 4;
+			const inDisc = Math.hypot(x - w / 2, y - h / 2) < Math.min(w, h) / 4;
+			px[p] = inDisc ? 30 : Math.round((x / w) * 255);
+			px[p + 1] = inDisc ? 40 : Math.round((y / h) * 255);
+			px[p + 2] = inDisc ? 60 : 200;
+			px[p + 3] = 255;
+		}
+	}
+	return px;
+};
+
+const W = 120;
+const H = 90;
+const PX_PER_MM = W / 100;
+
+describe('adjustGrid', () => {
+	it('hands back the same grid while the adjustments are neutral', () => {
+		const grid = computeCellGrid(testPixels(W, H), W, H, 30);
+		expect(adjustGrid(grid, defaultParams())).toBe(grid);
+	});
+
+	it('returns new channels once an adjustment is set', () => {
+		const grid = computeCellGrid(testPixels(W, H), W, H, 30);
+		const adjusted = adjustGrid(grid, { ...defaultParams(), brightness: 0.2 });
+		expect(adjusted).not.toBe(grid);
+		expect(adjusted.cols).toBe(grid.cols);
+		expect(adjusted.r).not.toEqual(grid.r);
+	});
+});
+
+describe('effectiveHatch', () => {
+	it('prefers a layer override over the global parameter', () => {
+		const params = defaultParams();
+		const layer: LayerConfig = { ...defaultCmyLayers()[0], penWidthMm: 0.8 };
+		expect(effectiveHatch(layer, params).penWidthMm).toBe(0.8);
+		expect(effectiveHatch(layer, params).spacingMinMm).toBe(params.spacingMinMm);
+	});
+});
+
+describe('wobbleOptions', () => {
+	it('is null while hand-drawn is off', () => {
+		expect(wobbleOptions({ ...defaultParams(), handDrawn: false }, 3)).toBeNull();
+	});
+
+	it('scales the wobble into px', () => {
+		const params = { ...defaultParams(), handDrawn: true, wobbleAmplitudeMm: 0.5 };
+		expect(wobbleOptions(params, 4)?.amplitudePx).toBe(2);
+	});
+});
+
+describe('angleForRegion', () => {
+	it('spreads the layer range over the bounding box diagonal', () => {
+		const layer = { ...defaultCmyLayers()[0], angleMin: 10, angleMax: 100 };
+		expect(angleForRegion(layer, { boundsW: 10, boundsH: 0 })).toBe(10);
+		expect(angleForRegion(layer, { boundsW: 0, boundsH: 10 })).toBe(100);
+		expect(angleForRegion(layer, { boundsW: 5, boundsH: 5 })).toBeCloseTo(55);
+	});
+});
+
+describe('hatchLayer', () => {
+	const params = defaultParams();
+	const layer = defaultCmyLayers()[0];
+	const grid = computeCellGrid(testPixels(W, H), W, H, params.resolution);
+	const { result, regionCount } = segmentLayer(grid, layer, params);
+
+	it('keeps one line list per region, empty for regions outside the threshold band', () => {
+		expect(result.regions.length).toBe(regionCount);
+		const narrow = { ...params, hatchThresholdLow: 0.6, hatchThresholdHigh: 1 };
+		const hatched = hatchLayer(layer, result, narrow, PX_PER_MM, null, null);
+		expect(hatched.segments.length).toBe(result.regions.length);
+		result.regions.forEach((region, index) => {
+			if (region.ink < 0.6) expect(hatched.segments[index]).toEqual([]);
+		});
+		expect(hatched.segments.some((lines) => lines.length > 0)).toBe(true);
+		expect(hatched.lineCount).toBe(hatched.segments.reduce((sum, l) => sum + l.length / 4, 0));
+		expect(hatched.polylines).toBeNull();
+	});
+
+	it('keeps every line inside the clip rect', () => {
+		const clip = marginClip(12, W, H);
+		const hatched = hatchLayer(layer, result, params, PX_PER_MM, clip, null);
+		for (const lines of hatched.segments) {
+			for (let k = 0; k < lines.length; k += 2) {
+				expect(lines[k]).toBeGreaterThanOrEqual(12 - 1e-9);
+				expect(lines[k]).toBeLessThanOrEqual(W - 12 + 1e-9);
+				expect(lines[k + 1]).toBeGreaterThanOrEqual(12 - 1e-9);
+				expect(lines[k + 1]).toBeLessThanOrEqual(H - 12 + 1e-9);
+			}
+		}
+	});
+
+	it('adds a polyline list per region when wobble is on, and keeps the segments', () => {
+		const wobbly = { ...params, handDrawn: true };
+		const straight = hatchLayer(layer, result, params, PX_PER_MM, null, null);
+		const hatched = hatchLayer(
+			layer,
+			result,
+			wobbly,
+			PX_PER_MM,
+			null,
+			wobbleOptions(wobbly, PX_PER_MM)
+		);
+		expect(hatched.segments).toEqual(straight.segments);
+		expect(hatched.polylines?.length).toBe(result.regions.length);
+		hatched.segments.forEach((lines, index) => {
+			expect(hatched.polylines?.[index].length).toBe(lines.length / 4);
+		});
+	});
+});
+
+describe('marginClip', () => {
+	it('is null without a margin', () => {
+		expect(marginClip(0, W, H)).toBeNull();
+	});
+});
+
+describe('renderFrame', () => {
+	it('gives the same lines as walking the stages one by one', () => {
+		const params = { ...defaultParams(), contrast: 0.15 };
+		const layers = defaultCmyLayers();
+		layers[1].enabled = false;
+		const px = testPixels(W, H);
+
+		const grid = adjustGrid(computeCellGrid(px, W, H, params.resolution), params);
+		const stepwise = layers
+			.filter((layer) => layer.enabled)
+			.map((layer) => {
+				const { result } = segmentLayer(grid, layer, params);
+				return toExportLayer(layer, hatchLayer(layer, result, params, PX_PER_MM, null, null));
+			});
+
+		const frame = renderFrame(px, W, H, params, layers, PX_PER_MM, 0);
+		expect(frame.map((entry) => entry.layer.id)).toEqual([layers[0].id, layers[2].id]);
+		expect(frame).toEqual(stepwise);
+		expect(frame[0].polylines).toBeUndefined();
+	});
+
+	it('wobbles every enabled layer when hand-drawn is on', () => {
+		const params = { ...defaultParams(), handDrawn: true };
+		const frame = renderFrame(testPixels(W, H), W, H, params, defaultCmyLayers(), PX_PER_MM, 6);
+		expect(frame.length).toBe(3);
+		for (const entry of frame) expect(entry.polylines?.length).toBe(entry.segments.length);
+	});
+});
