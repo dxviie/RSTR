@@ -36,6 +36,15 @@ const context = await browser.newContext({ acceptDownloads: true });
   random built-in preset — some presets have a single layer. Pick a preset
   deterministically via the select under the "presets" group title
   (`page.selectOption('select:below(:text("presets"))', 'CMY classic')`).
+- Each section title holds its tools as icon buttons, found by `aria-label`
+  inside `.group-tools`: `roll the … settings` / `roll the layers`,
+  `reset the …`, `undo the last roll or reset of the …`, and
+  `layers dice options` (opens `.dice-config`). Undo and reset only exist
+  while they apply. A lockable row's name is a `button.row-label`
+  (`aria-label="lock <name>"`, `aria-pressed`); the slider inputs carry the
+  row name as `aria-label`. A dice roll persists the settings like an edit.
+  The open rng debug panel covers the left pane: use its own section
+  buttons (`.roll-sections`) while it is open.
 - The export buttons (`↓ SVG`, `↓ PNG`) are disabled while
   segmentation/hatching runs; wait for the PNG button to become enabled
   before and after every settings change.
