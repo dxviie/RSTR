@@ -6,6 +6,7 @@
 const sw = self as unknown as ServiceWorkerGlobalScope;
 
 import { build, files, version } from '$service-worker';
+import { isCutoutAsset, isCutoutCache } from '$lib/rstr2/cutout/assets';
 
 const CACHE = `rstr-${version}`;
 
@@ -20,9 +21,14 @@ const SKIP_PRECACHE = [
 	'/how/milkmaid-source.webp'
 ];
 
+// The background removal model and its runtime weigh about 100 MB. They are
+// downloaded on first use and kept in a cache of their own (see
+// $lib/rstr2/cutout/modelStore.ts), so this worker never precaches them,
+// never copies them into its versioned cache and never deletes theirs.
 const ASSETS = [
-	...build, // the app itself
-	...files.filter((file) => !SKIP_PRECACHE.includes(file)) // everything in `static`
+	...build.filter((file) => !isCutoutAsset(file)), // the app itself
+	// everything in `static`
+	...files.filter((file) => !SKIP_PRECACHE.includes(file) && !isCutoutAsset(file))
 ];
 
 sw.addEventListener('install', (event) => {
@@ -37,7 +43,7 @@ sw.addEventListener('install', (event) => {
 sw.addEventListener('activate', (event) => {
 	async function deleteOldCaches() {
 		for (const key of await caches.keys()) {
-			if (key !== CACHE) await caches.delete(key);
+			if (key !== CACHE && !isCutoutCache(key)) await caches.delete(key);
 		}
 	}
 
@@ -49,6 +55,8 @@ sw.addEventListener('fetch', (event) => {
 
 	const url = new URL(event.request.url);
 	if (url.origin !== sw.location.origin) return;
+	// straight to the network, untouched: the cutout code caches these itself
+	if (isCutoutAsset(url)) return;
 
 	async function respond() {
 		const cache = await caches.open(CACHE);
