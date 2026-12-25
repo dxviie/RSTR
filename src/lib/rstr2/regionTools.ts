@@ -5,6 +5,11 @@
 // object allocation. Outer contours come out clockwise and holes
 // counter-clockwise, so the default SVG nonzero fill rule renders holes
 // correctly.
+//
+// Cells with a negative label are outside the picture (see the mask in
+// segmentation.ts). They belong to no region and get no geometry; where a
+// region meets them its contour runs along the edge, as it does along the
+// border of the grid.
 
 export interface RegionGeometry {
 	id: number;
@@ -44,13 +49,15 @@ export const buildRegionGeometries = (
 
 	// CSR-style cell lists per region
 	const counts = new Int32Array(regionCount);
-	for (let i = 0; i < n; i++) counts[labels[i]]++;
+	for (let i = 0; i < n; i++) {
+		if (labels[i] >= 0) counts[labels[i]]++;
+	}
 	const starts = new Int32Array(regionCount + 1);
 	for (let r = 0; r < regionCount; r++) starts[r + 1] = starts[r] + counts[r];
 	const cellIdx = new Int32Array(n);
 	const fill = starts.slice(0, regionCount);
 	for (let i = 0; i < n; i++) {
-		cellIdx[fill[labels[i]]++] = i;
+		if (labels[i] >= 0) cellIdx[fill[labels[i]]++] = i;
 	}
 
 	const geometries: RegionGeometry[] = new Array(regionCount);
@@ -151,7 +158,7 @@ export const buildRegionGeometries = (
 	return geometries;
 };
 
-/** Mean of `values` per region label. */
+/** Mean of `values` per region label. Cells with a negative label are skipped. */
 export const meanPerRegion = (
 	values: Float32Array,
 	labels: Int32Array,
@@ -160,6 +167,7 @@ export const meanPerRegion = (
 	const sum = new Float64Array(regionCount);
 	const count = new Int32Array(regionCount);
 	for (let i = 0; i < labels.length; i++) {
+		if (labels[i] < 0) continue;
 		sum[labels[i]] += values[i];
 		count[labels[i]]++;
 	}

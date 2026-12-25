@@ -6,7 +6,7 @@
 //
 // Nothing in here touches the DOM or reactive state.
 
-import { computeCellGrid, type CellGrid } from './grid';
+import { computeCellGrid, insideMask, type CellGrid } from './grid';
 import { handDrawnPolylines, type HandDrawnOptions, type HatchPolyline } from './handDrawn';
 import { clipSegmentsToRect, hatchPolygon, spacingForInk, type HatchSegments } from './hatchTools';
 import { adjustColors, isNeutralAdjustment, type ImageAdjustments } from './imageAdjust';
@@ -88,7 +88,12 @@ export const segmentLayer = (
 	params: Rstr2Params
 ): { result: LayerResult; regionCount: number } => {
 	const values = extractChannel(grid.r, grid.g, grid.b, layer.channel, layer.color);
-	const seg = segmentGrid(values, grid.cols, grid.rows, segmentationOptions(params));
+	// cells the picture does not cover are no region's business: no
+	// contour runs around them and no line is drawn into them
+	const seg = segmentGrid(values, grid.cols, grid.rows, {
+		...segmentationOptions(params),
+		mask: insideMask(grid)
+	});
 	const geometries = buildRegionGeometries(
 		seg.labels,
 		seg.regionCount,

@@ -228,6 +228,13 @@
 				Load an image or video from your device, or drop it straight onto the render. Nothing is
 				uploaded. It all runs in your browser.
 			</dd>
+			<dt>transparent images</dt>
+			<dd>
+				A PNG or WebP with a see-through background keeps its shape. Where the image is transparent,
+				RSTR draws nothing at all, on every layer, and the regions follow the edge of what is there.
+				The same goes for any paper the input does not reach: beside an image that sits inside a
+				page format, or past the corners of a rotated crop.
+			</dd>
 			<dt>input thumbnail</dt>
 			<dd>Hold it down to peek at the input with the adjustments below applied.</dd>
 			<dt>zoom in</dt>

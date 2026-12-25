@@ -15,6 +15,12 @@
 // - slic: SLIC superpixels — localized k-means over (x, y, intensity) that
 //   carves the grid into compact, roughly cell-size regions. Tolerance-based
 //   merging then joins similar neighbouring superpixels, mosaic-style.
+//
+// A mask can mark cells as outside the picture (bare paper, a removed
+// background). Every stage then treats the mask's edge like the edge of the
+// grid: outside cells are never read, never join a region and come back
+// with label -1. Without a mask each stage runs exactly as it did before
+// masks existed.
 
 export type SegmentationAlgorithm = 'watershed' | 'posterize' | 'kmeans' | 'slic';
 
@@ -30,10 +36,15 @@ export interface SegmentationOptions {
 	slicCellSize?: number;
 	/** slic only — 0..1 spatial rigidity of the superpixels (default 0.5) */
 	slicCompactness?: number;
+	/**
+	 * per-cell flag, 0 = outside the picture, anything else = inside. Outside
+	 * cells get label -1 and have no say in how the inside is split up
+	 */
+	mask?: Uint8Array;
 }
 
 export interface Segmentation {
-	/** per-cell compact region label, 0..regionCount-1 */
+	/** per-cell compact region label, 0..regionCount-1; -1 for cells outside the mask */
 	labels: Int32Array;
 	regionCount: number;
 	/** mean input value per region (0..1), indexed by label */
@@ -129,7 +140,51 @@ const boxBlur3 = (src: Float32Array, width: number, height: number): Float32Arra
 	return dst;
 };
 
-const gradientMagnitude = (values: Float32Array, width: number, height: number): Float32Array => {
+/**
+ * boxBlur3 for a masked grid: each inside cell averages the inside cells of
+ * its 3x3 window, so nothing bleeds in from outside. Outside cells stay 0
+ * and are never read downstream.
+ */
+const boxBlur3Masked = (
+	src: Float32Array,
+	width: number,
+	height: number,
+	inside: Uint8Array
+): Float32Array => {
+	const dst = new Float32Array(src.length);
+	for (let y = 0; y < height; y++) {
+		const y0 = y > 0 ? y - 1 : 0;
+		const y1 = y < height - 1 ? y + 1 : height - 1;
+		for (let x = 0; x < width; x++) {
+			if (!inside[y * width + x]) continue;
+			const x0 = x > 0 ? x - 1 : 0;
+			const x1 = x < width - 1 ? x + 1 : width - 1;
+			let sum = 0;
+			let count = 0;
+			for (let yy = y0; yy <= y1; yy++) {
+				const row = yy * width;
+				for (let xx = x0; xx <= x1; xx++) {
+					if (!inside[row + xx]) continue;
+					sum += src[row + xx];
+					count++;
+				}
+			}
+			dst[y * width + x] = sum / count;
+		}
+	}
+	return dst;
+};
+
+/**
+ * Central differences, clamped at the grid border. With a mask, an outside
+ * neighbour counts as border too: the cell's own value stands in for it.
+ */
+const gradientMagnitude = (
+	values: Float32Array,
+	width: number,
+	height: number,
+	inside?: Uint8Array
+): Float32Array => {
 	const gradient = new Float32Array(values.length);
 	for (let y = 0; y < height; y++) {
 		const yUp = y > 0 ? y - 1 : 0;
@@ -137,9 +192,21 @@ const gradientMagnitude = (values: Float32Array, width: number, height: number):
 		for (let x = 0; x < width; x++) {
 			const xLeft = x > 0 ? x - 1 : 0;
 			const xRight = x < width - 1 ? x + 1 : width - 1;
-			const gx = values[y * width + xRight] - values[y * width + xLeft];
-			const gy = values[yDown * width + x] - values[yUp * width + x];
-			gradient[y * width + x] = Math.abs(gx) + Math.abs(gy);
+			const i = y * width + x;
+			let right = y * width + xRight;
+			let left = y * width + xLeft;
+			let down = yDown * width + x;
+			let up = yUp * width + x;
+			if (inside) {
+				if (!inside[i]) continue;
+				if (!inside[right]) right = i;
+				if (!inside[left]) left = i;
+				if (!inside[down]) down = i;
+				if (!inside[up]) up = i;
+			}
+			const gx = values[right] - values[left];
+			const gy = values[down] - values[up];
+			gradient[i] = Math.abs(gx) + Math.abs(gy);
 		}
 	}
 	return gradient;
@@ -152,7 +219,8 @@ const gradientMagnitude = (values: Float32Array, width: number, height: number):
 /**
  * Label every plateau-aware local minimum of the gradient with its own marker
  * and record the marker's characteristic value (mean over the plateau).
- * Cells that are not part of a minimum keep label -1.
+ * Cells that are not part of a minimum keep label -1. Plateaus stop at the
+ * mask's edge, so every connected piece of the inside gets a marker.
  */
 const findMinimaMarkers = (
 	gradient: Float32Array,
@@ -160,10 +228,13 @@ const findMinimaMarkers = (
 	width: number,
 	height: number,
 	labels: Int32Array,
-	markerValues: number[]
+	markerValues: number[],
+	inside?: Uint8Array
 ): number => {
 	const n = gradient.length;
 	const visited = new Uint8Array(n);
+	// outside cells never start a plateau and never join one
+	if (inside) for (let i = 0; i < n; i++) if (!inside[i]) visited[i] = 1;
 	const stack: number[] = [];
 	const plateau: number[] = [];
 	let labelCount = 0;
@@ -189,6 +260,7 @@ const findMinimaMarkers = (
 				else if (d === 2 && c >= width) nb = c - width;
 				else if (d === 3 && c < n - width) nb = c + width;
 				if (nb < 0) continue;
+				if (inside && !inside[nb]) continue;
 				const gn = gradient[nb];
 				if (gn < g0) {
 					isMinimum = false;
@@ -225,11 +297,14 @@ const flood = (
 	width: number,
 	height: number,
 	labels: Int32Array,
-	markerValues: number[]
+	markerValues: number[],
+	inside?: Uint8Array
 ): void => {
 	const n = gradient.length;
 	const heap = new MinHeap();
 	const queued = new Uint8Array(n);
+	// outside cells count as queued from the start: the flood never enters them
+	if (inside) for (let i = 0; i < n; i++) if (!inside[i]) queued[i] = 1;
 
 	const pushNeighbours = (i: number) => {
 		const x = i % width;
@@ -284,20 +359,28 @@ const flood = (
 // 									POSTERIZE / K-MEANS + CCL
 //***************************************************************
 
-/** Connected component labeling over per-cell class ids (4-connectivity). */
+/**
+ * Connected component labeling over per-cell class ids (4-connectivity).
+ * Outside cells keep label -1 and components never reach across them.
+ */
 const connectedComponents = (
 	classes: Int32Array,
 	width: number,
 	height: number,
-	labels: Int32Array
+	labels: Int32Array,
+	inside?: Uint8Array
 ): number => {
 	const n = classes.length;
 	labels.fill(-1);
 	const stack: number[] = [];
 	let count = 0;
+	// a cell a component may still take: unlabeled, same class, inside
+	const open = (nb: number, cls: number): boolean =>
+		labels[nb] < 0 && classes[nb] === cls && (!inside || inside[nb] !== 0);
 
 	for (let i = 0; i < n; i++) {
 		if (labels[i] >= 0) continue;
+		if (inside && !inside[i]) continue;
 		const cls = classes[i];
 		const label = count++;
 		labels[i] = label;
@@ -306,25 +389,47 @@ const connectedComponents = (
 		while (stack.length > 0) {
 			const c = stack.pop()!;
 			const cx = c % width;
-			if (cx > 0 && labels[c - 1] < 0 && classes[c - 1] === cls) {
+			if (cx > 0 && open(c - 1, cls)) {
 				labels[c - 1] = label;
 				stack.push(c - 1);
 			}
-			if (cx < width - 1 && labels[c + 1] < 0 && classes[c + 1] === cls) {
+			if (cx < width - 1 && open(c + 1, cls)) {
 				labels[c + 1] = label;
 				stack.push(c + 1);
 			}
-			if (c >= width && labels[c - width] < 0 && classes[c - width] === cls) {
+			if (c >= width && open(c - width, cls)) {
 				labels[c - width] = label;
 				stack.push(c - width);
 			}
-			if (c < n - width && labels[c + width] < 0 && classes[c + width] === cls) {
+			if (c < n - width && open(c + width, cls)) {
 				labels[c + width] = label;
 				stack.push(c + width);
 			}
 		}
 	}
 	return count;
+};
+
+/**
+ * Run a per-cell classifier on the inside cells alone, packed into one
+ * array, and spread the classes back over the grid. The classifier's
+ * statistics (the k-means sample and centers) then never see an outside
+ * value. Outside cells get class -1; the component pass skips them.
+ */
+const classifyInside = (
+	values: Float32Array,
+	inside: Uint8Array,
+	classify: (packed: Float32Array) => Int32Array
+): Int32Array => {
+	const n = values.length;
+	let m = 0;
+	for (let i = 0; i < n; i++) if (inside[i]) m++;
+	const packed = new Float32Array(m);
+	for (let i = 0, k = 0; i < n; i++) if (inside[i]) packed[k++] = values[i];
+	const packedClasses = classify(packed);
+	const classes = new Int32Array(n).fill(-1);
+	for (let i = 0, k = 0; i < n; i++) if (inside[i]) classes[i] = packedClasses[k++];
+	return classes;
 };
 
 const posterizeClasses = (values: Float32Array, tolerance: number): Int32Array => {
@@ -409,13 +514,19 @@ const kmeansClasses = (values: Float32Array, tolerance: number): Int32Array => {
  * 2S x 2S window around its center. Returns a per-cell cluster id; fragments
  * of a cluster that end up spatially disconnected are split apart afterwards
  * by the caller's connected-component pass.
+ *
+ * With a mask only inside cells are clustered and outside cells come back as
+ * class -1. A cluster whose lattice block has no inside cell sits out (unless
+ * the grid fallback hands it some), so no center is ever read off an outside
+ * value.
  */
 const slicClasses = (
 	values: Float32Array,
 	width: number,
 	height: number,
 	cellSize: number,
-	compactness: number
+	compactness: number,
+	inside?: Uint8Array
 ): Int32Array => {
 	const n = values.length;
 	const S = Math.max(2, Math.round(cellSize));
@@ -428,25 +539,56 @@ const slicClasses = (
 	const cx = new Float64Array(k);
 	const cy = new Float64Array(k);
 	const cv = new Float64Array(k);
+	// clusters that hold a real center; without a mask that is all of them
+	const live = new Uint8Array(k).fill(1);
 
 	// seed centers on a regular grid, nudged to the lowest-gradient cell in
 	// their 3x3 neighbourhood so they don't start on an edge
-	const gradient = gradientMagnitude(values, width, height);
+	const gradient = gradientMagnitude(values, width, height, inside);
 	for (let gy = 0; gy < gridRows; gy++) {
 		for (let gx = 0; gx < gridCols; gx++) {
 			const x = Math.min(width - 1, Math.floor((gx + 0.5) * stepX));
 			const y = Math.min(height - 1, Math.floor((gy + 0.5) * stepY));
-			let best = y * width + x;
+			let best = !inside || inside[y * width + x] ? y * width + x : -1;
 			const y0 = Math.max(0, y - 1);
 			const y1 = Math.min(height - 1, y + 1);
 			const x0 = Math.max(0, x - 1);
 			const x1 = Math.min(width - 1, x + 1);
 			for (let yy = y0; yy <= y1; yy++) {
 				for (let xx = x0; xx <= x1; xx++) {
-					if (gradient[yy * width + xx] < gradient[best]) best = yy * width + xx;
+					const i = yy * width + xx;
+					if (inside && !inside[i]) continue;
+					if (best < 0 || gradient[i] < gradient[best]) best = i;
 				}
 			}
 			const c = gy * gridCols + gx;
+			if (best < 0 && inside) {
+				// the seed and its neighbours are all outside: start from the
+				// closest inside cell of this lattice block instead, so a hole in
+				// the mask does not cost the cells around it their cluster
+				const bx0 = Math.ceil(gx * stepX);
+				const bx1 = gx === gridCols - 1 ? width - 1 : Math.ceil((gx + 1) * stepX) - 1;
+				const by0 = Math.ceil(gy * stepY);
+				const by1 = gy === gridRows - 1 ? height - 1 : Math.ceil((gy + 1) * stepY) - 1;
+				let bestDist = Infinity;
+				for (let yy = by0; yy <= by1; yy++) {
+					for (let xx = bx0; xx <= bx1; xx++) {
+						if (!inside[yy * width + xx]) continue;
+						const d = (xx - x) * (xx - x) + (yy - y) * (yy - y);
+						if (d < bestDist) {
+							bestDist = d;
+							best = yy * width + xx;
+						}
+					}
+				}
+			}
+			if (best < 0) {
+				// a block with no inside cell at all needs no cluster: park it
+				live[c] = 0;
+				cx[c] = x;
+				cy[c] = y;
+				continue;
+			}
 			cx[c] = best % width;
 			cy[c] = Math.floor(best / width);
 			cv[c] = values[best];
@@ -468,6 +610,7 @@ const slicClasses = (
 		dist.fill(Infinity);
 		classes.fill(-1);
 		for (let c = 0; c < k; c++) {
+			if (!live[c]) continue;
 			const x0 = Math.max(0, Math.floor(cx[c] - S));
 			const x1 = Math.min(width - 1, Math.ceil(cx[c] + S));
 			const y0 = Math.max(0, Math.floor(cy[c] - S));
@@ -487,10 +630,16 @@ const slicClasses = (
 			}
 		}
 
+		// the windows above run over outside cells as well, which keeps that
+		// loop as tight as it was. What they assigned there is dropped here,
+		// before anything reads it.
+		if (inside) for (let i = 0; i < n; i++) if (!inside[i]) classes[i] = -1;
+
 		// cells outside every search window (possible when centers drift near an
 		// uneven grid edge) fall back to their regular grid cluster
 		for (let i = 0; i < n; i++) {
 			if (classes[i] < 0) {
+				if (inside && !inside[i]) continue;
 				const gx = Math.min(gridCols - 1, Math.floor((i % width) / stepX));
 				const gy = Math.min(gridRows - 1, Math.floor(Math.floor(i / width) / stepY));
 				classes[i] = gy * gridCols + gx;
@@ -504,6 +653,7 @@ const slicClasses = (
 		counts.fill(0);
 		for (let i = 0; i < n; i++) {
 			const c = classes[i];
+			if (c < 0) continue; // outside the mask
 			sumX[c] += i % width;
 			sumY[c] += Math.floor(i / width);
 			sumV[c] += values[i];
@@ -512,6 +662,7 @@ const slicClasses = (
 		let moved = 0;
 		for (let c = 0; c < k; c++) {
 			if (counts[c] === 0) continue;
+			live[c] = 1;
 			const nx = sumX[c] / counts[c];
 			const ny = sumY[c] / counts[c];
 			moved += Math.abs(nx - cx[c]) + Math.abs(ny - cy[c]);
@@ -532,6 +683,10 @@ const slicClasses = (
  * Shared region post-processing on a labeled grid: optional tolerance-based
  * merging + thin transition-region absorption (watershed), minimum-size
  * absorption, and compact relabeling with per-region stats.
+ *
+ * Cells labeled -1 are outside the mask. They are in no region and in no
+ * adjacency pair, so nothing ever merges across them or into them, and
+ * they stay -1.
  */
 const finalizeSegmentation = (
 	labels: Int32Array,
@@ -548,10 +703,13 @@ const finalizeSegmentation = (
 	const sum = new Float64Array(initialCount);
 	const size = new Int32Array(initialCount);
 	for (let r = 0; r < initialCount; r++) parent[r] = r;
+	let insideCount = 0;
 	for (let i = 0; i < n; i++) {
 		const label = labels[i];
+		if (label < 0) continue;
 		sum[label] += values[i];
 		size[label]++;
+		insideCount++;
 	}
 
 	const find = (r: number): number => {
@@ -585,9 +743,10 @@ const finalizeSegmentation = (
 		for (let x = 0; x < width; x++) {
 			const i = y * width + x;
 			const label = labels[i];
+			if (label < 0) continue;
 			if (x < width - 1) {
 				const other = labels[i + 1];
-				if (other !== label) {
+				if (other !== label && other >= 0) {
 					const key = label < other ? label * initialCount + other : other * initialCount + label;
 					if (!pairKeys.has(key)) {
 						pairKeys.add(key);
@@ -598,7 +757,7 @@ const finalizeSegmentation = (
 			}
 			if (y < height - 1) {
 				const other = labels[i + width];
-				if (other !== label) {
+				if (other !== label && other >= 0) {
 					const key = label < other ? label * initialCount + other : other * initialCount + label;
 					if (!pairKeys.has(key)) {
 						pairKeys.add(key);
@@ -646,8 +805,29 @@ const finalizeSegmentation = (
 		const bestTo = new Int32Array(initialCount);
 		const nbMin = new Float64Array(initialCount);
 		const nbMax = new Float64Array(initialCount);
-		const sizeCap = Math.max(64, n * 0.05);
+		const sizeCap = Math.max(64, insideCount * 0.05);
 		const streakPasses = options.algorithm === 'watershed' ? 4 : 0;
+
+		// one shared border between two different regions
+		const visit = (ra: number, rb: number) => {
+			perimeter[ra]++;
+			perimeter[rb]++;
+			const meanA = sum[ra] / size[ra];
+			const meanB = sum[rb] / size[rb];
+			const diff = Math.abs(meanA - meanB);
+			if (diff < bestDiff[ra]) {
+				bestDiff[ra] = diff;
+				bestTo[ra] = rb;
+			}
+			if (diff < bestDiff[rb]) {
+				bestDiff[rb] = diff;
+				bestTo[rb] = ra;
+			}
+			if (meanB < nbMin[ra]) nbMin[ra] = meanB;
+			if (meanB > nbMax[ra]) nbMax[ra] = meanB;
+			if (meanA < nbMin[rb]) nbMin[rb] = meanA;
+			if (meanA > nbMax[rb]) nbMax[rb] = meanA;
+		};
 
 		for (let pass = 0; pass < streakPasses; pass++) {
 			perimeter.fill(0);
@@ -659,38 +839,33 @@ const finalizeSegmentation = (
 			for (let y = 0; y < height; y++) {
 				for (let x = 0; x < width; x++) {
 					const i = y * width + x;
-					const ra = find(labels[i]);
-					// image border contributes to the perimeter
-					if (x === 0) perimeter[ra]++;
-					if (x === width - 1) perimeter[ra]++;
-					if (y === 0) perimeter[ra]++;
-					if (y === height - 1) perimeter[ra]++;
-					const visit = (rb: number) => {
-						perimeter[ra]++;
-						perimeter[rb]++;
-						const meanA = sum[ra] / size[ra];
-						const meanB = sum[rb] / size[rb];
-						const diff = Math.abs(meanA - meanB);
-						if (diff < bestDiff[ra]) {
-							bestDiff[ra] = diff;
-							bestTo[ra] = rb;
-						}
-						if (diff < bestDiff[rb]) {
-							bestDiff[rb] = diff;
-							bestTo[rb] = ra;
-						}
-						if (meanB < nbMin[ra]) nbMin[ra] = meanB;
-						if (meanB > nbMax[ra]) nbMax[ra] = meanB;
-						if (meanA < nbMin[rb]) nbMin[rb] = meanA;
-						if (meanA > nbMax[rb]) nbMax[rb] = meanA;
-					};
+					const ra = labels[i] < 0 ? -1 : find(labels[i]);
+					if (ra >= 0) {
+						// image border contributes to the perimeter
+						if (x === 0) perimeter[ra]++;
+						if (x === width - 1) perimeter[ra]++;
+						if (y === 0) perimeter[ra]++;
+						if (y === height - 1) perimeter[ra]++;
+					}
 					if (x < width - 1) {
-						const rb = find(labels[i + 1]);
-						if (rb !== ra) visit(rb);
+						const rb = labels[i + 1] < 0 ? -1 : find(labels[i + 1]);
+						if (ra >= 0 && rb >= 0) {
+							if (rb !== ra) visit(ra, rb);
+						} else if (ra >= 0) {
+							perimeter[ra]++; // the mask's edge is border too
+						} else if (rb >= 0) {
+							perimeter[rb]++;
+						}
 					}
 					if (y < height - 1) {
-						const rb = find(labels[i + width]);
-						if (rb !== ra) visit(rb);
+						const rb = labels[i + width] < 0 ? -1 : find(labels[i + width]);
+						if (ra >= 0 && rb >= 0) {
+							if (rb !== ra) visit(ra, rb);
+						} else if (ra >= 0) {
+							perimeter[ra]++;
+						} else if (rb >= 0) {
+							perimeter[rb]++;
+						}
 					}
 				}
 			}
@@ -748,6 +923,7 @@ const finalizeSegmentation = (
 	const compact = new Int32Array(initialCount).fill(-1);
 	let regionCount = 0;
 	for (let i = 0; i < n; i++) {
+		if (labels[i] < 0) continue; // outside the mask
 		const root = find(labels[i]);
 		if (compact[root] < 0) compact[root] = regionCount++;
 		labels[i] = compact[root];
@@ -777,11 +953,30 @@ export const segmentGrid = (
 	options: SegmentationOptions
 ): Segmentation => {
 	const n = width * height;
+	const inside = options.mask;
+	if (inside) {
+		if (inside.length !== n) {
+			throw new RangeError(`segmentGrid: mask has ${inside.length} cells, the grid has ${n}`);
+		}
+		let any = false;
+		for (let i = 0; i < n && !any; i++) any = inside[i] !== 0;
+		// nothing inside: no regions, and no algorithm has to cope with an empty grid
+		if (!any) {
+			return {
+				labels: new Int32Array(n).fill(-1),
+				regionCount: 0,
+				regionMean: new Float32Array(0),
+				regionSize: new Int32Array(0)
+			};
+		}
+	}
 
 	let smoothed = values;
 	const smoothingPasses = Math.max(0, Math.round(options.smoothing));
 	for (let pass = 0; pass < smoothingPasses; pass++) {
-		smoothed = boxBlur3(smoothed, width, height);
+		smoothed = inside
+			? boxBlur3Masked(smoothed, width, height, inside)
+			: boxBlur3(smoothed, width, height);
 	}
 
 	const labels = new Int32Array(n);
@@ -793,15 +988,20 @@ export const segmentGrid = (
 			posterizeClasses(smoothed, options.tolerance),
 			width,
 			height,
-			labels
+			labels,
+			inside
 		);
 		applyToleranceMerge = false;
 	} else if (options.algorithm === 'kmeans') {
+		const tolerance = options.tolerance;
 		initialCount = connectedComponents(
-			kmeansClasses(smoothed, options.tolerance),
+			inside
+				? classifyInside(smoothed, inside, (packed) => kmeansClasses(packed, tolerance))
+				: kmeansClasses(smoothed, tolerance),
 			width,
 			height,
-			labels
+			labels,
+			inside
 		);
 		applyToleranceMerge = false;
 	} else if (options.algorithm === 'slic') {
@@ -814,19 +1014,29 @@ export const segmentGrid = (
 				width,
 				height,
 				options.slicCellSize ?? 8,
-				options.slicCompactness ?? 0.5
+				options.slicCompactness ?? 0.5,
+				inside
 			),
 			width,
 			height,
-			labels
+			labels,
+			inside
 		);
 		applyToleranceMerge = true;
 	} else {
-		const gradient = gradientMagnitude(smoothed, width, height);
+		const gradient = gradientMagnitude(smoothed, width, height, inside);
 		labels.fill(-1);
 		const markerValues: number[] = [];
-		initialCount = findMinimaMarkers(gradient, smoothed, width, height, labels, markerValues);
-		flood(gradient, smoothed, width, height, labels, markerValues);
+		initialCount = findMinimaMarkers(
+			gradient,
+			smoothed,
+			width,
+			height,
+			labels,
+			markerValues,
+			inside
+		);
+		flood(gradient, smoothed, width, height, labels, markerValues, inside);
 		applyToleranceMerge = true;
 	}
 
