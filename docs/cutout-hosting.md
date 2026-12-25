@@ -133,12 +133,15 @@ Stated plainly, because it is not settled:
   weights it was converted from.
 
 RSTR's repository contains no weights. They are fetched at run time, from
-your own bucket or from the public copy. RSTR itself is free software under
-GPL-3.0 and the studio does not charge for background removal. If that
-changes, or if the authors answer the issue, this section needs another
-look. A model with a clear licence for the weights exists (BiRefNet, MIT,
-whose authors state the weights may be used commercially). It is several
-times heavier to run, which is why it was not chosen.
+your own bucket or from the public copy. The studio is free to use and does
+not charge for background removal. It does take paid orders for plots, and a
+plot ordered from a cut-out picture is a commercial use of what the model
+produced. Whether the weights allow that is the open question above, and it
+is the site owner's call to make. If the authors answer the issue, this
+section needs another look. A model with a clear licence for the weights
+exists (BiRefNet, MIT, whose authors state the weights may be used
+commercially). It is several times heavier to run, which is why it was not
+chosen.
 
 ONNX Runtime Web is MIT licensed.
 

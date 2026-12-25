@@ -12,6 +12,7 @@ Versions up to 2.3.0 were tagged after the fact, on the commit that was live at 
 
 ## Unreleased
 
+- Studio: remove the background of an image. A switch in the image section finds the subject and leaves everything else as bare paper, with an edge control for the cut. The model runs in your browser, so the image stays on your device. It is fetched once, on first use.
 - Studio: paper the picture does not cover stays bare. A transparent PNG keeps its shape, and the space around a picture on a page format, or past the corners of a rotated crop, gets no lines on any layer. Before, layers that read light as ink (red, green, blue, luminance) hatched that space solid.
 - Studio: a dice for every section. Segmentation, lines and layers each roll on their own, next to an undo and a reset back to the preset you started from. Click a setting's name to lock it, and the dice and reset skip it; pen width starts locked. The layers dice lets you pick what it changes: inks, channels, angles, line overrides, layer count, or only pen sets that exist. The one randomize-everything button is gone.
 - Studio: zoom into the artwork on the canvas. Scroll or pinch to zoom, drag to move around, double-click to zoom in or see the whole sheet. Nothing re-renders, the lines stay sharp, and the zoom holds while you change settings. Moving the input inside the sheet is now its own mode. Switch to it with the arrows button on the canvas, or press R.

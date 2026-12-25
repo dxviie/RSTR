@@ -38,7 +38,7 @@ export const STAGES: { stage: Stage; label: string }[] = [
 
 export const UPCOMING: RoadmapItem[] = [
 	{ title: 'zoom into your artwork on the canvas', issue: 42, stage: 'live' },
-	{ title: 'background removal, for any subject', issue: 46, stage: 'next' },
+	{ title: 'background removal, for any subject', issue: 46, stage: 'live' },
 	{ title: 'more fills: cross-hatch, stipple, contours, symbols', issue: 43, stage: 'next' },
 	{ title: 'several pictures in one plot, placed freely', issue: 45, stage: 'later' },
 	{ title: 'halftone and dithering', issue: 44, stage: 'later' }

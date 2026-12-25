@@ -235,6 +235,26 @@
 				The same goes for any paper the input does not reach: beside an image that sits inside a
 				page format, or past the corners of a rotated crop.
 			</dd>
+			<dt>remove background</dt>
+			<dd>
+				Draws only the subject of a still image and leaves the rest as bare paper, like a
+				transparent image would. A model finds the subject. It runs in your browser, so the image
+				stays on your device like everything else here. The first time, the model has to be fetched:
+				about 100 MB, with a bar that shows the download and a ✕ that stops it. After that it is
+				kept on your device and works offline. Finding the subject takes from a few seconds to about
+				half a minute, depending on the device, and needs a good gigabyte of memory while it runs,
+				which can be too much for an older phone. Turning the switch off brings the whole image
+				back, and turning it on again is instant. A new image starts with it off. Not available for
+				video.
+			</dd>
+			<dt>edge</dt>
+			<dd>
+				Where the cut runs through the soft rim of the subject. Lower keeps more of the fringe
+				(hair, fur, soft shadows), higher cuts closer in. While you move it, the render shows the
+				image with the removed part washed out. The cut follows the sampling grid, so a higher
+				segmentation resolution gives a finer outline. Moving or zooming the image with reposition
+				keeps the cut-out in place on the subject.
+			</dd>
 			<dt>input thumbnail</dt>
 			<dd>Hold it down to peek at the input with the adjustments below applied.</dd>
 			<dt>zoom in</dt>

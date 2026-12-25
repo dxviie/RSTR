@@ -8,7 +8,7 @@ import type { LayerConfig } from '$lib/rstr2/layers';
 import type { Rstr2Params } from '$lib/rstr2/params';
 import type { HatchedLayer, LayerResult } from '$lib/rstr2/pipeline';
 import type { Rstr2Settings } from '$lib/rstr2/presets';
-import type { PreviewBase } from '$lib/rstr2/sourcePixels';
+import { matteToCanvas, type PreviewBase } from '$lib/rstr2/sourcePixels';
 import { identityView, type InputView } from '$lib/rstr2/viewTransform';
 
 /** a plain deep copy; also unwraps $state proxies, which structuredClone refuses */
@@ -42,6 +42,27 @@ export class Picture {
 	/** crop / reposition of the source inside its frame */
 	view: InputView = $state(identityView());
 
+	// Background removal. It belongs to the picture, not to its look:
+	// presets, the dice and reset leave it alone.
+	cutout = $state({
+		/** draw only the subject */
+		on: false,
+		/** where the cut runs through the matte's soft edge, 0..1 */
+		edge: 0.5
+	});
+	/**
+	 * The model's matte for the current source: matteSize × matteSize values
+	 * (255 = subject) stretched over the whole source. Null until the model
+	 * has run on this source.
+	 */
+	matte: Uint8ClampedArray | null = $state.raw(null);
+	matteSize = 0;
+	/** the matte as a canvas, to draw through the crop view (not reactive) */
+	matteCanvas: HTMLCanvasElement | null = null;
+	/** the last frame read, before the cut: the edge control re-cuts from these (not reactive) */
+	framePixels: Uint8ClampedArray | null = null;
+	frameMatte: Uint8ClampedArray | null = null;
+
 	// What the pipeline made of it. Grids and line lists hold typed arrays
 	// and long number lists, so they stay raw: only reassignment is tracked.
 	pixels: Uint8ClampedArray | null = $state.raw(null);
@@ -65,6 +86,21 @@ export class Picture {
 	linesH = 0;
 
 	status = $state({ busy: false, segMs: 0, hatchMs: 0, regions: 0, lines: 0 });
+
+	setMatte(alpha: Uint8ClampedArray, size: number) {
+		this.matte = alpha;
+		this.matteSize = size;
+		this.matteCanvas = matteToCanvas(alpha, size);
+	}
+
+	/** a new source: the matte of the old one says nothing about it */
+	clearMatte() {
+		this.matte = null;
+		this.matteSize = 0;
+		this.matteCanvas = null;
+		this.frameMatte = null;
+		this.cutout.on = false;
+	}
 
 	constructor(id: string, settings: Rstr2Settings, baseline?: Rstr2Settings | null) {
 		this.id = id;
