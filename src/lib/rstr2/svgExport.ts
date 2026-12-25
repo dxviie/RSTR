@@ -10,6 +10,7 @@ import { CHANNEL_LABELS, type LayerConfig } from './layers';
 import { segmentsToSvgPath, type HatchSegments } from './hatchTools';
 import { polylinesToSvgPath, type HatchPolyline } from './handDrawn';
 import type { Rstr2Settings } from './presets';
+import type { PenGroup } from './penGroups';
 
 export interface ExportLayer {
 	layer: LayerConfig;
@@ -141,6 +142,70 @@ export const buildSvgDocument = (
 	svg += `<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="${outputWidthMm.toFixed(2)}mm" height="${outputHeightMm.toFixed(2)}mm" viewBox="0 0 ${widthPx} ${heightPx}">\n`;
 	for (const layer of layers) {
 		svg += layerGroupSvg(layer);
+	}
+	svg += '</svg>\n';
+	return svg;
+};
+
+/**
+ * One settings comment per picture of a design, ready for buildDesignSvg.
+ * A single picture gets today's comment unchanged; with several, each
+ * comment says which picture it describes.
+ */
+export const designSettingsComments = (pictures: Rstr2Settings[]): string[] => {
+	if (pictures.length <= 1) return pictures.map(settingsComment);
+	const marker = '  https://rstr.d17e.dev\n';
+	return pictures.map((picture, index) =>
+		settingsComment(picture).replace(
+			marker,
+			`${marker}\n  picture ${index + 1} of ${pictures.length}\n`
+		)
+	);
+};
+
+/** one pen of a design as an inkscape layer: layerGroupSvg's markup under the group's id and label */
+const penGroupSvg = (group: PenGroup): string => {
+	const { id, label, color, penWidthPx, segments, polylines } = group;
+	let svg = `<g id="${escapeAttr(id)}" inkscape:groupmode="layer" inkscape:label="${escapeAttr(label)}" stroke="${escapeAttr(color)}" stroke-width="${penWidthPx.toFixed(3)}" fill="none" stroke-linecap="round" opacity="0.85" style="mix-blend-mode: multiply;">\n`;
+	if (polylines) {
+		for (const lineList of polylines) {
+			if (lineList.length === 0) continue;
+			svg += `<path d="${polylinesToSvgPath(lineList)}" />\n`;
+		}
+	} else {
+		for (const segmentList of segments) {
+			if (segmentList.length === 0) continue;
+			svg += `<path d="${segmentsToSvgPath(segmentList)}" />\n`;
+		}
+	}
+	svg += '</g>\n';
+	return svg;
+};
+
+/**
+ * Build an SVG document for a whole design: one layer per pen group, with
+ * the group's label and id, in the given order.
+ *
+ * @param widthPx  sheet width in px: defines the coordinate space
+ * @param heightPx sheet height in px
+ * @param widthMm  physical sheet width
+ * @param heightMm physical sheet height, exact (a page format's own number)
+ * @param comments complete XML comments (or empty strings), written at the
+ *        very top of the document in order, where buildSvgDocument puts
+ *        its settings comment
+ */
+export const buildDesignSvg = (
+	groups: PenGroup[],
+	widthPx: number,
+	heightPx: number,
+	widthMm: number,
+	heightMm: number,
+	comments: string[] = []
+): string => {
+	let svg = comments.join('');
+	svg += `<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="${widthMm.toFixed(2)}mm" height="${heightMm.toFixed(2)}mm" viewBox="0 0 ${widthPx} ${heightPx}">\n`;
+	for (const group of groups) {
+		svg += penGroupSvg(group);
 	}
 	svg += '</svg>\n';
 	return svg;
