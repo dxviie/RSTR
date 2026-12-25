@@ -279,6 +279,33 @@
 				to get the whole picture back. The magnifier button next to the arrows, R again or Esc takes you
 				back to zooming.
 			</dd>
+			<dt>place on a page</dt>
+			<dd>
+				With an output format on, reposition works on the picture as a whole. Drag it to move it on
+				the page. Scroll, or pull one of its corner handles, to size it. Alt/⌥ + scroll, or the
+				round handle above its top edge, turns it, and it catches at every quarter turn. The arrow
+				keys nudge it by 1 mm, by 10 mm with shift. On a touch screen, drag, pinch and twist with
+				two fingers. Whatever ends up in the margin or off the page is left out of the plot. The
+				<em>⛶ fit page</em> chip puts the picture back whole and centered. To change what the picture
+				shows, double-click it or press the crop button next to the arrows: the same gestures then move,
+				zoom and rotate the image inside its own outline, as they do without a format. Esc takes you one
+				step back each time.
+			</dd>
+			<dt>several pictures</dt>
+			<dd>
+				The strip at the top of the left column holds the pictures of the plot. <em>+</em> adds
+				another image, and so does dropping one on the render once there are two.
+				<em>⧉ copy</em> duplicates the selected picture with everything it has. Pictures share one
+				page, so the second picture turns an output format on if none was, and the format stays on
+				while there is more than one. Click a picture in the strip or on the render to select it.
+				Each picture has its own crop, background removal, adjustments, segmentation, lines and
+				layers. Those sections show the number of the picture they belong to, and presets, dice,
+				reset and undo work on that picture only. Output width, format and margin belong to the
+				sheet. Pictures further right in the strip are drawn later, on top;
+				<em>◂ ▸</em> move the selected one through that order. Where pictures overlap, both are
+				drawn, lines over lines. <em>✕</em> removes the selected picture on the second click. A video
+				takes the plot for itself and cannot be combined with other pictures.
+			</dd>
 			<dt>brightness / contrast</dt>
 			<dd>Brighten or darken the image, and push contrast around mid grey, before segmentation.</dd>
 			<dt>gamma / key</dt>
@@ -469,8 +496,10 @@
 				is active), or pick more sizes from the list: A2–A0, B-series, US letter/legal/tabloid,
 				squares, AxiDraw beds and a custom width × height. The render takes the page's shape, the
 				export becomes exactly that page, and the whole image starts fitted inside the margins. From
-				there, reposition it into the sheet (see <em>reposition</em> under image). Named sheets are turned
-				to match the input (flip them with ⇄); a new input starts back at no format.
+				there, move, size and turn it on the sheet (see <em>place on a page</em> under image). Named sheets
+				are turned to match the input (flip them with ⇄); a new input starts back at no format. A plot
+				of several pictures always has a format: you can change it, and every picture keeps its place
+				relative to the page, but you cannot turn it off.
 			</dd>
 			<dt>margin (mm)</dt>
 			<dd>
@@ -480,7 +509,12 @@
 				compose. Defaults to 10mm; 0 disables the mask.
 			</dd>
 			<dt>↓ SVG</dt>
-			<dd>A plottable SVG with one layer group per pen, ready for plotter software.</dd>
+			<dd>
+				A plottable SVG with one layer group per pen, ready for plotter software. With several
+				pictures, layers that share an ink and a pen width go into one group, whichever picture they
+				come from, so the plotter needs one pen change per pen. The settings of every picture are
+				stored in the file.
+			</dd>
 			<dt>↓ PNG</dt>
 			<dd>The current render as an image, for screens, sharing and regular printing.</dd>
 			<dt>⚡ order this plot</dt>

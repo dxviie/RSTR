@@ -12,6 +12,7 @@ import { clipSegmentsToRect, hatchPolygon, spacingForInk, type HatchSegments } f
 import { adjustColors, isNeutralAdjustment, type ImageAdjustments } from './imageAdjust';
 import { extractChannel, type LayerConfig } from './layers';
 import type { Rstr2Params } from './params';
+import { transformSegments, type Affine } from './placement';
 import { buildRegionGeometries } from './regionTools';
 import { segmentGrid, type SegmentationOptions } from './segmentation';
 import type { ExportLayer } from './svgExport';
@@ -206,6 +207,51 @@ export const hatchLayer = (
 	};
 };
 
+/**
+ * Where a picture that was hatched in its own frame goes on the sheet. A
+ * page holds each picture at a size, a spot and an angle of its own: the
+ * lines are made at the picture's own scale first and placed after.
+ */
+export interface SheetPlacement {
+	/** frame px -> sheet px */
+	matrix: Affine;
+	/** what the sheet's lines are cut to: the page inside its margin */
+	clip: ClipRect | null;
+	/** sheet px per mm of paper: sizes the wobble */
+	pxPerMm: number;
+}
+
+/**
+ * Put a layer hatched in its own frame (straight lines, nothing clipped) on
+ * the sheet: through the placement, cut to the drawable area, and only then
+ * made hand-drawn, so the wobble runs at the sheet's scale and a cut line
+ * keeps a clean end.
+ */
+export const placeLayer = (
+	raw: HatchedLayer,
+	sheet: SheetPlacement,
+	wobble: HandDrawnOptions | null
+): HatchedLayer => {
+	const { matrix, clip } = sheet;
+	let lineCount = 0;
+	const segments = raw.segments.map((lines): HatchSegments => {
+		if (lines.length === 0) return lines;
+		let placed = transformSegments(lines, matrix);
+		if (clip) placed = clipSegmentsToRect(placed, clip.x0, clip.y0, clip.x1, clip.y1);
+		lineCount += placed.length / 4;
+		return placed;
+	});
+	return {
+		layerId: raw.layerId,
+		color: raw.color,
+		// a placement turns and scales evenly: one factor for every direction
+		penWidthPx: raw.penWidthPx * Math.hypot(matrix.a, matrix.b),
+		segments,
+		polylines: wobble ? segments.map((lines) => handDrawnPolylines(lines, wobble)) : null,
+		lineCount
+	};
+};
+
 /** the margin band of a page format as a clip rect; null when there is none */
 export const marginClip = (maskInsetPx: number, w: number, h: number): ClipRect | null =>
 	maskInsetPx > 0
@@ -223,7 +269,8 @@ export const toExportLayer = (layer: LayerConfig, hatched: HatchedLayer): Export
 /**
  * Run one frame through the whole pipeline in one go: grid -> adjust ->
  * per-layer segmentation -> hatching. What the frame-sequence export calls
- * for every frame of a video.
+ * for every frame of a video. With `sheet` the frame is the picture's own
+ * and its lines come back placed on the sheet.
  */
 export const renderFrame = (
 	px: Uint8ClampedArray,
@@ -232,15 +279,19 @@ export const renderFrame = (
 	params: Rstr2Params,
 	layers: LayerConfig[],
 	pxPerMm: number,
-	maskInsetPx: number
+	maskInsetPx: number,
+	sheet: SheetPlacement | null = null
 ): ExportLayer[] => {
 	const grid = adjustGrid(computeCellGrid(px, w, h, params.resolution), params);
 	const clip = marginClip(maskInsetPx, w, h);
-	const wobble = wobbleOptions(params, pxPerMm);
+	const wobble = wobbleOptions(params, sheet ? sheet.pxPerMm : pxPerMm);
 	return layers
 		.filter((layer) => layer.enabled)
 		.map((layer) => {
 			const { result } = segmentLayer(grid, layer, params);
-			return toExportLayer(layer, hatchLayer(layer, result, params, pxPerMm, clip, wobble));
+			const hatched = sheet
+				? placeLayer(hatchLayer(layer, result, params, pxPerMm, null, null), sheet, wobble)
+				: hatchLayer(layer, result, params, pxPerMm, clip, wobble);
+			return toExportLayer(layer, hatched);
 		});
 };

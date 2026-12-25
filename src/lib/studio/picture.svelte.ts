@@ -7,6 +7,8 @@ import type { CellGrid } from '$lib/rstr2/grid';
 import type { LayerConfig } from '$lib/rstr2/layers';
 import type { Rstr2Params } from '$lib/rstr2/params';
 import type { HatchedLayer, LayerResult } from '$lib/rstr2/pipeline';
+import type { Placement } from '$lib/rstr2/placement';
+import type { ParamSection, UndoStep } from '$lib/rstr2/sectionDice';
 import type { Rstr2Settings } from '$lib/rstr2/presets';
 import { matteToCanvas, type PreviewBase } from '$lib/rstr2/sourcePixels';
 import { identityView, type InputView } from '$lib/rstr2/viewTransform';
@@ -42,6 +44,21 @@ export class Picture {
 	/** crop / reposition of the source inside its frame */
 	view: InputView = $state(identityView());
 
+	/**
+	 * Where the picture sits on the page while a page format is on: its
+	 * center, its printed width and its angle. Without a page the picture is
+	 * the sheet and this is not read.
+	 */
+	placement: Placement = $state({ cxMm: 0, cyMm: 0, widthMm: 100, rotation: 0 });
+	/**
+	 * The next load of `inputImage` restores a picture that already has its
+	 * crop, cut-out and placement (a copy, a saved design): leave them be
+	 * (not reactive, cleared by that load).
+	 */
+	keepStateOnLoad = false;
+	/** on a page, but its image was not there yet to be placed (not reactive) */
+	needsPlacement = false;
+
 	// Background removal. It belongs to the picture, not to its look:
 	// presets, the dice and reset leave it alone.
 	cutout = $state({
@@ -66,6 +83,9 @@ export class Picture {
 	// What the pipeline made of it. Grids and line lists hold typed arrays
 	// and long number lists, so they stay raw: only reassignment is tracked.
 	pixels: Uint8ClampedArray | null = $state.raw(null);
+	/** the frame `pixels` was read into: the source's own size (set with the pixels) */
+	pixelsW = $state(0);
+	pixelsH = $state(0);
 	previewBase: PreviewBase | null = $state.raw(null);
 	cellGrid: CellGrid | null = $state.raw(null);
 	adjustedGrid: CellGrid | null = $state.raw(null);
@@ -75,17 +95,38 @@ export class Picture {
 	 * layer done so far: the stage draws them as they come in.
 	 */
 	lines: HatchedLayer[] = $state.raw([]);
+	/**
+	 * The same pass in the picture's own frame: straight lines, nothing
+	 * clipped. On a page this is what gets placed, and what follows the
+	 * pointer while the picture is moved. Without a page it is `lines`.
+	 */
+	frameLines: HatchedLayer[] = $state.raw([]);
+	/** `frameLines` holds a whole pass */
+	frameComplete = $state(false);
+	/** the frame `frameLines` was hatched in and its scale (not reactive) */
+	frameLinesW = 0;
+	frameLinesH = 0;
+	frameLinesPxPerMm = 0;
 	/** a hatch pass has finished for the current source */
 	hatchReady = $state(false);
 	/** counts finished hatch passes: the lines changed for good */
 	hatchVersion = $state(0);
 	/** a re-render is under way: `lines` may hold part of a pass (not reactive) */
 	stale = false;
-	/** the frame the last finished pass hatched for, in px (not reactive) */
+	/** the sheet the last finished pass made its lines for, in px (not reactive) */
 	linesW = 0;
 	linesH = 0;
 
 	status = $state({ busy: false, segMs: 0, hatchMs: 0, regions: 0, lines: 0 });
+
+	// Undo steps per section, see pushUndo in sectionDice: a roll or reset
+	// can be stepped back until the section is edited by hand.
+	paramUndo: Record<ParamSection, UndoStep<Partial<Rstr2Params>>[]> = $state.raw({
+		image: [],
+		segmentation: [],
+		lines: []
+	});
+	layerUndo: UndoStep<LayerConfig[]>[] = $state.raw([]);
 
 	setMatte(alpha: Uint8ClampedArray, size: number) {
 		this.matte = alpha;

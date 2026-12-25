@@ -65,11 +65,26 @@
 		type DiceSection,
 		type LayerDicePart,
 		type LayersDiceConfig,
-		type ParamSection,
-		type UndoStep
+		type ParamSection
 	} from '$lib/rstr2/sectionDice';
 	import { polylinesToSegments } from '$lib/rstr2/handDrawn';
-	import { effectiveHatch, renderFrame } from '$lib/rstr2/pipeline';
+	import { effectiveHatch, renderFrame, type SheetPlacement } from '$lib/rstr2/pipeline';
+	import {
+		applyAffine,
+		applyPlacementGesture,
+		containPlacement,
+		defaultPlacement,
+		invertAffine,
+		placementCornersMm,
+		placementMatrix,
+		placementsEqual,
+		pointInPlacement,
+		rescalePlacement,
+		resizeFromCorner,
+		rotationFromHandle,
+		type Placement
+	} from '$lib/rstr2/placement';
+	import { groupByPen, type PenLines } from '$lib/rstr2/penGroups';
 	import { PAPER_COLOR, setInkStyle, strokeLayer, strokeLayerIn } from '$lib/rstr2/draw';
 	import {
 		createFrameReader,
@@ -81,7 +96,13 @@
 	import { cutoutSizeLabel } from '$lib/rstr2/cutout/assets';
 	import { Picture, plainCopy } from '$lib/studio/picture.svelte';
 	import PicturePipeline from '$lib/studio/PicturePipeline.svelte';
-	import { buildSvgDocument, type ExportLayer } from '$lib/rstr2/svgExport';
+	import PictureStrip from '$lib/studio/PictureStrip.svelte';
+	import {
+		buildDesignSvg,
+		buildSvgDocument,
+		designSettingsComments,
+		type ExportLayer
+	} from '$lib/rstr2/svgExport';
 	import {
 		defaultPlotterConfig,
 		estimateLayerPlotTime,
@@ -102,7 +123,6 @@
 	} from '$lib/rstr2/video';
 	import {
 		applyGesture,
-		containView,
 		gestureBetween,
 		identityView,
 		snapAngle,
@@ -134,7 +154,8 @@
 		MORE_FORMATS,
 		QUICK_FORMATS,
 		resolveOutputFormat,
-		sanitizeCustomMm
+		sanitizeCustomMm,
+		type ResolvedFormat
 	} from '$lib/rstr2/outputFormat';
 	import { buildZip, type ZipEntry } from '$lib/rstr2/zip';
 	import { buildExportName } from '$lib/rstr2/exportName';
@@ -186,11 +207,17 @@
 	};
 
 	const initialSettings = loadInitialSettings();
-	// The picture on the stage: its source, its crop, its look and what the
-	// pipeline made of it. The names below are how the rest of this file has
-	// always read those values; anything that replaces one of them (rather
+	// The pictures of the design, bottom of the stack first. Each has its own
+	// source, crop, look and place on the page, and its own pipeline. One of
+	// them is selected: the settings panes and the stage gestures work on it.
+	// The names below are how the rest of this file has always read the
+	// selected picture's values; anything that replaces one of them (rather
 	// than changing something inside it) writes through `pic`.
-	const pic = new Picture('p1', initialSettings, storedBaseline);
+	const pictures: Picture[] = $state([new Picture('p1', initialSettings, storedBaseline)]);
+	let pictureSeq = 1;
+	let selectedId = $state('p1');
+	const pic = $derived(pictures.find((picture) => picture.id === selectedId) ?? pictures[0]);
+	const selectedIndex = $derived(Math.max(pictures.indexOf(pic), 0));
 	// where the current look started, see Picture.baseline
 	const baseline = $derived(pic.baseline);
 	const params = $derived(pic.params);
@@ -198,7 +225,6 @@
 
 	const inputImage = $derived(pic.inputImage);
 	// filename of the current image source (for export names); '' when none
-	const inputName = $derived(pic.inputName);
 	// source natural dimensions: the working frame (imgWidth/imgHeight,
 	// derived below) follows them, reshaped to the page aspect while an
 	// output format is active
@@ -206,8 +232,25 @@
 	const srcHeight = $derived(pic.srcHeight);
 	const cellGrid = $derived(pic.cellGrid);
 	const previewBase = $derived(pic.previewBase);
-	const hatchReady = $derived(pic.hatchReady);
-	const status = $derived(pic.status);
+	// there is something to show on the sheet / every picture has its lines
+	const hatchReady = $derived(pictures.some((picture) => picture.hatchReady));
+	const allHatched = $derived(pictures.every((picture) => picture.hatchReady));
+	// the render as a whole: the numbers under "export" count every picture
+	const status = $derived.by(() => {
+		const sum = { busy: false, segMs: 0, hatchMs: 0, regions: 0, lines: 0 };
+		for (const picture of pictures) {
+			sum.busy ||= picture.status.busy;
+			sum.segMs += picture.status.segMs;
+			sum.hatchMs += picture.status.hatchMs;
+			sum.regions += picture.status.regions;
+			sum.lines += picture.status.lines;
+		}
+		return sum;
+	});
+	// counts finished hatch passes of any picture: the sheet changed for good
+	const hatchVersion = $derived(
+		pictures.reduce((sum, picture) => sum + picture.hatchVersion, pictures.length)
+	);
 
 	let hatchCanvas: HTMLCanvasElement | undefined = $state();
 	let adjustCanvas: HTMLCanvasElement | undefined = $state();
@@ -277,12 +320,27 @@
 	const resolvedFormat = $derived(
 		resolveOutputFormat(outputFormatId, customFormat.w, customFormat.h, formatOrientation)
 	);
-	// the working frame all pipeline stages and canvases live in: the
-	// source's own size — reshaped to the page aspect while a format is on
-	const imgWidth = $derived(srcWidth);
-	const imgHeight = $derived(
-		resolvedFormat && srcWidth ? frameHeightFor(srcWidth, resolvedFormat) : srcHeight
+	// The sheet all canvases and exports live in. Without a page format it is
+	// the picture's own frame. On a page it has the page's shape and is as
+	// wide as the widest picture on it, within bounds that keep thin pens
+	// drawable and the canvases affordable. The lines are vectors either way.
+	const SHEET_MIN_PX = 1600;
+	const SHEET_MAX_PX = 4096;
+	const imgWidth = $derived(
+		resolvedFormat && srcWidth
+			? Math.min(
+					Math.max(SHEET_MIN_PX, ...pictures.map((picture) => picture.srcWidth)),
+					SHEET_MAX_PX
+				)
+			: srcWidth
 	);
+	const imgHeight = $derived(
+		resolvedFormat && imgWidth ? frameHeightFor(imgWidth, resolvedFormat) : srcHeight
+	);
+	// the page as it is this instant, for code that has just changed it
+	const currentPage = (): ResolvedFormat | null => resolvedFormat;
+	// sheet px per mm of page; 0 without a page
+	const sheetPxPerMm = $derived(resolvedFormat && imgWidth ? imgWidth / resolvedFormat.wMm : 0);
 	// physical output size: the page when a format is active, else the
 	// user's width setting with the height following the frame aspect
 	const outputWidthEff = $derived(resolvedFormat ? resolvedFormat.wMm : params.outputWidthMm);
@@ -305,14 +363,52 @@
 	// on the stage. In-memory only and reset with every new source; scrubbing
 	// a video keeps it, so all frames of a sequence share the framing.
 	const view = $derived(pic.view);
-	// what the reset chip returns to: the image exactly as loaded — or, on a
-	// page format, the whole image fitted inside the drawable area
-	const defaultView = $derived(
-		resolvedFormat
-			? containView(srcWidth, srcHeight, imgWidth, imgHeight, marginPx)
-			: identityView()
-	);
+	// what the crop's reset chip returns to: the image exactly as loaded
+	const defaultView = identityView();
 	const viewIsDefault = $derived(viewsEqual(view, defaultView));
+
+	// On a page every picture is hatched in its own frame and then placed:
+	// where it goes, what the page cuts off and at which scale.
+	const sheetFor = (picture: Picture): SheetPlacement | null =>
+		resolvedFormat && sheetPxPerMm && picture.srcWidth
+			? {
+					matrix: placementMatrix(
+						picture.placement,
+						picture.srcWidth,
+						picture.srcHeight,
+						sheetPxPerMm
+					),
+					clip: { x0: marginPx, y0: marginPx, x1: imgWidth - marginPx, y1: imgHeight - marginPx },
+					pxPerMm: sheetPxPerMm
+				}
+			: null;
+	// frame px per mm of paper: the picture's own printed width on a page,
+	// the output width setting without one
+	const framePxPerMm = (picture: Picture): number => {
+		if (!picture.srcWidth) return 0;
+		const widthMm = resolvedFormat ? picture.placement.widthMm : picture.params.outputWidthMm;
+		return widthMm > 0 ? picture.srcWidth / widthMm : 0;
+	};
+
+	// On a page, reposition moves the selected picture: drag it, scroll to
+	// size it, ⌥ scroll to turn it, or pull a handle. "Crop inside" hands the
+	// same gestures to the crop, inside the picture's own frame. Without a
+	// page the picture is the sheet and reposition is the crop, as before.
+	let cropInside = $state(false);
+	// the placement a gesture in flight has reached; the picture takes it
+	// over when the gesture ends, and only then are its lines placed anew
+	let livePlacement: Placement | null = $state.raw(null);
+	const placementNow = $derived(livePlacement ?? pic.placement);
+	// what the placement's reset chip returns to: the whole picture, as large
+	// as the drawable area takes it
+	const fittedPlacement = $derived(
+		resolvedFormat && srcWidth
+			? containPlacement(srcWidth, srcHeight, resolvedFormat.wMm, resolvedFormat.hMm, marginMmEff)
+			: null
+	);
+	const placementIsDefault = $derived(
+		fittedPlacement === null || placementsEqual(pic.placement, fittedPlacement)
+	);
 	let stageEl: HTMLElement | undefined = $state();
 	let cropCanvas: HTMLCanvasElement | undefined = $state();
 	// a crop gesture is in flight right now (pointers down / recent wheel)
@@ -329,6 +425,8 @@
 	// same gestures to the crop above, which re-runs the pipeline.
 	type StageMode = 'inspect' | 'reposition';
 	let stageMode = $state('inspect' as StageMode);
+	// reposition is moving the picture on its page right now, not cropping it
+	const placing = $derived(stageMode === 'reposition' && resolvedFormat !== null && !cropInside);
 	// Display only: this never reaches the pipeline or an export. It survives
 	// re-renders (zoom into an eye, move a slider, still on the eye) and goes
 	// back to the fit with a new source, a reshaped frame or a reposition.
@@ -439,14 +537,173 @@
 	const onDrop = (event: DragEvent) => {
 		event.preventDefault();
 		dragActive = false;
-		openFile(event.dataTransfer?.files);
+		const files = event.dataTransfer?.files;
+		// on a plot of several pictures a dropped image joins them; a lone
+		// picture is replaced, as it always was
+		if (pictures.length > 1 && files?.length) addPictureFiles(files);
+		else openFile(files);
 	};
+
+	//***************************************************************
+	// 												SEVERAL PICTURES
+	//***************************************************************
+
+	// A plot can hold several pictures. They share one page, each at its own
+	// size, spot and angle, each with its own crop, cut-out and look. The
+	// strip at the top of the left pane picks the one the panes work on.
+
+	let addInput: HTMLInputElement | undefined = $state();
+
+	/**
+	 * Several pictures need a page to sit on. When none is on, pick the
+	 * smallest of the quick formats that holds the art at the size it has
+	 * now, and put the picture in the middle of it at that size.
+	 */
+	const ensurePage = () => {
+		if (resolvedFormat || !srcWidth) return;
+		const wMm = outputWidthEff;
+		const hMm = outputHeightEff;
+		const long = Math.max(wMm, hMm);
+		const short = Math.min(wMm, hMm);
+		const fits =
+			QUICK_FORMATS.find((format) => format.h >= long && format.w >= short) ??
+			QUICK_FORMATS[QUICK_FORMATS.length - 1];
+		outputFormatId = fits.id;
+		formatOrientation = wMm > hMm ? 'landscape' : 'portrait';
+		const page = currentPage();
+		if (!page) return;
+		const margin = clampMarginMm(params.fitMarginMm, page);
+		const first = pictures[0];
+		const room = containPlacement(first.srcWidth, first.srcHeight, page.wMm, page.hMm, margin);
+		Object.assign(first.placement, room, { widthMm: Math.min(wMm, room.widthMm) });
+		Object.assign(inspect, fitInspectView());
+	};
+
+	/** a new picture starts with the look of the one selected: same pens, same style */
+	const newPicture = (from: Picture): Picture => {
+		const picture = new Picture(
+			`p${++pictureSeq}`,
+			plainCopy({ params: from.params, layers: from.layers }),
+			plainCopy(from.baseline)
+		);
+		return picture;
+	};
+
+	/** show a picture that just joined the plot: selected, ready to be placed */
+	const showAdded = (picture: Picture) => {
+		clearTimeout(cropIdleTimer);
+		if (cropActive) commitView();
+		cropInside = false;
+		selectedId = picture.id;
+		selectedPreset = '';
+		Object.assign(inspect, fitInspectView());
+		stageMode = 'reposition';
+		showModeTip('reposition', MODE_TIP_MS);
+	};
+
+	const addPictureFiles = (files: ArrayLike<File> | null | undefined) => {
+		const images = Array.from(files ?? []).filter((file) => file.type.startsWith('image/'));
+		if (images.length === 0 || videoSrc || !srcWidth) {
+			if (files?.length && images.length === 0) {
+				inputError = {
+					title: `can't add "${files[0].name}"`,
+					detail: `only images can join a plot of several pictures.`,
+					convert: false
+				};
+			}
+			return;
+		}
+		inputError = null;
+		for (const file of images) {
+			const reader = new FileReader();
+			reader.onload = () => {
+				ensurePage();
+				const picture = newPicture(pic);
+				picture.inputName = file.name;
+				picture.needsPlacement = true;
+				picture.inputImage = reader.result as string;
+				pictures.push(picture);
+				showAdded(picture);
+			};
+			reader.readAsDataURL(file);
+		}
+	};
+
+	/** a copy of a picture: same image, crop, cut-out and look, set a little to the side */
+	const duplicatePicture = (id: string) => {
+		const source = pictures.find((picture) => picture.id === id);
+		if (!source || !source.srcWidth || videoSrc) return;
+		ensurePage();
+		const page = currentPage();
+		if (!page) return;
+		const copy = newPicture(source);
+		copy.inputName = source.inputName;
+		Object.assign(copy.view, source.view);
+		copy.cutout.on = source.cutout.on;
+		copy.cutout.edge = source.cutout.edge;
+		if (source.matte) copy.setMatte(source.matte, source.matteSize);
+		const step = Math.min(page.wMm, page.hMm) * 0.05;
+		Object.assign(copy.placement, source.placement, {
+			cxMm: source.placement.cxMm + step,
+			cyMm: source.placement.cyMm + step
+		});
+		// its image loads like any other, but what it came with stays
+		copy.keepStateOnLoad = true;
+		copy.inputImage = source.inputImage;
+		pictures.splice(pictures.indexOf(source) + 1, 0, copy);
+		showAdded(copy);
+	};
+
+	const removePicture = (id: string) => {
+		const index = pictures.findIndex((picture) => picture.id === id);
+		if (index < 0 || pictures.length <= 1) return;
+		clearTimeout(cropIdleTimer);
+		if (cropActive) commitView();
+		const [gone] = pictures.splice(index, 1);
+		cutoutJob.cancelFor(gone);
+		cropInside = false;
+		if (selectedId === id) {
+			selectedId = pictures[Math.min(index, pictures.length - 1)].id;
+			selectedPreset = '';
+		}
+	};
+
+	/** one step up or down in the stack: later pictures are drawn on top */
+	const movePicture = (id: string, delta: number) => {
+		const index = pictures.findIndex((picture) => picture.id === id);
+		const target = index + delta;
+		if (index < 0 || target < 0 || target >= pictures.length) return;
+		const [picture] = pictures.splice(index, 1);
+		pictures.splice(target, 0, picture);
+	};
+
+	// The output width and the page margin are about the sheet, not about one
+	// picture: whatever the selected picture holds, the others take over.
+	$effect(() => {
+		const width = params.outputWidthMm;
+		const margin = params.fitMarginMm;
+		const others = pictures.filter((picture) => picture !== pic);
+		untrack(() => {
+			for (const picture of others) {
+				picture.params.outputWidthMm = width;
+				picture.params.fitMarginMm = margin;
+			}
+		});
+	});
 
 	//***************************************************************
 	// 														VIDEO INPUT
 	//***************************************************************
 
 	const openVideoFile = (file: File) => {
+		if (pictures.length > 1) {
+			inputError = {
+				title: `"${file.name}" is a video`,
+				detail: `a video has the plot to itself. Remove the other pictures first, or pick an image.`,
+				convert: false
+			};
+			return;
+		}
 		closeVideo();
 		pic.inputImage = '';
 		pic.hatchReady = false;
@@ -660,17 +917,13 @@
 	let cropIdleTimer: ReturnType<typeof setTimeout> | undefined;
 	let cropRaf = 0;
 
-	// a crop (and a page format) belongs to the content it framed — new
-	// sources start over; the output width setting itself is kept
-	const resetViewState = () => {
-		cutoutJob.cancelFor(pic);
-		cutoutJob.clearNotes();
-		pic.clearMatte();
-		Object.assign(view, identityView());
+	// the stage back to where it starts: the whole sheet, nothing in flight
+	const resetStage = () => {
 		Object.assign(inspect, fitInspectView());
 		stageMode = 'inspect';
-		outputFormatId = '';
-		formatOrientation = 'portrait';
+		cropInside = false;
+		livePlacement = null;
+		handleGrab = null;
 		cropActive = false;
 		cropPending = false;
 		gestureEngaged = false;
@@ -678,45 +931,106 @@
 		hideModeTip();
 	};
 
-	// format toggles: reshape the frame, recompose the input into it (the
-	// whole image fitted inside the drawable area) and re-run the pipeline
+	/** a picture's crop and cut-out belong to the source they were made on */
+	const resetPictureView = (picture: Picture) => {
+		cutoutJob.cancelFor(picture);
+		if (picture === pic) cutoutJob.clearNotes();
+		picture.clearMatte();
+		Object.assign(picture.view, identityView());
+	};
+
+	// a crop (and a page format) belongs to the content it framed — new
+	// sources start over; the output width setting itself is kept. A page
+	// that holds several pictures stays: it is theirs, not this source's.
+	const resetViewState = () => {
+		resetPictureView(pic);
+		resetStage();
+		if (pictures.length === 1) {
+			outputFormatId = '';
+			formatOrientation = 'portrait';
+		}
+	};
+
+	// several pictures need a page to be placed on: the format cannot go
+	const pageRequired = $derived(pictures.length > 1);
+
+	// format toggles: the sheet takes the page's shape and every picture gets
+	// (or keeps) its place on it. The pipelines follow on their own.
 	const applyFormatSelection = (id: string) => {
 		if (id === outputFormatId || !srcWidth) return;
+		if (!id && pageRequired) return;
+		const before = resolvedFormat;
 		if (id === CUSTOM_FORMAT_ID && resolvedFormat) {
 			// start the custom page from whatever page was active
 			customFormat.w = resolvedFormat.wMm;
 			customFormat.h = resolvedFormat.hMm;
 		}
 		outputFormatId = id;
-		if (id && id !== CUSTOM_FORMAT_ID) formatOrientation = autoOrientation(srcWidth, srcHeight);
-		reframeToFormat();
+		// a page turns to match its only picture; one that holds several stays as it is
+		if (id && id !== CUSTOM_FORMAT_ID && !pageRequired) {
+			formatOrientation = autoOrientation(srcWidth, srcHeight);
+		}
+		pageChanged(before);
 	};
 
 	const toggleQuickFormat = (id: string) => applyFormatSelection(outputFormatId === id ? '' : id);
 
-	const onMoreFormat = (event: Event) =>
-		applyFormatSelection((event.currentTarget as HTMLSelectElement).value);
+	const onMoreFormat = (event: Event) => {
+		const select = event.currentTarget as HTMLSelectElement;
+		applyFormatSelection(select.value);
+		// a refused pick (no page while several pictures need one) must not stick
+		select.value = moreFormatValue;
+	};
 
 	const flipOrientation = () => {
+		const before = resolvedFormat;
 		formatOrientation = formatOrientation === 'portrait' ? 'landscape' : 'portrait';
-		reframeToFormat();
+		// a turned page keeps the pictures' sizes
+		pageChanged(before, 'short-side');
 	};
 
 	const setCustomDim = (axis: 'w' | 'h', value: number) => {
 		const mm = sanitizeCustomMm(value);
 		if (customFormat[axis] === mm) return;
+		const before = resolvedFormat;
 		customFormat[axis] = mm;
-		reframeToFormat();
+		pageChanged(before);
 	};
 
-	const reframeToFormat = () => {
-		if (!pic.sourceEl || !srcWidth) return;
-		// the frame changes shape, so a zoomed view has nothing to hold on to
+	/** where a picture starts on a page: the first one fills it, later ones take a corner each */
+	const startPlacement = (picture: Picture, page: ResolvedFormat): Placement => {
+		const margin = clampMarginMm(params.fitMarginMm, page);
+		const index = pictures.indexOf(picture);
+		return index <= 0
+			? containPlacement(picture.srcWidth, picture.srcHeight, page.wMm, page.hMm, margin)
+			: defaultPlacement(picture.srcWidth, picture.srcHeight, page.wMm, page.hMm, margin, index);
+	};
+
+	/**
+	 * The page came, went or changed size. A new page places every picture
+	 * on it; a resized one keeps each picture where it was, relative to the
+	 * page. Nothing is read from the sources again: the frames stay.
+	 */
+	const pageChanged = (before: ResolvedFormat | null, scaleBy: 'fit' | 'short-side' = 'fit') => {
+		const after = resolvedFormat;
+		// the sheet changes shape, so a zoomed view has nothing to hold on to
 		Object.assign(inspect, fitInspectView());
-		// the canvases must take the new frame size before anything draws
-		flushSync();
-		Object.assign(view, defaultView);
-		commitView();
+		cropInside = false;
+		livePlacement = null;
+		if (!after) return;
+		for (const picture of pictures) {
+			if (!picture.srcWidth) {
+				// still loading: placed when its image arrives
+				picture.needsPlacement = true;
+				continue;
+			}
+			Object.assign(
+				picture.placement,
+				before
+					? rescalePlacement(picture.placement, before, after, scaleBy)
+					: startPlacement(picture, after)
+			);
+		}
 	};
 
 	// the more-formats picker mirrors the selection unless a quick toggle owns it
@@ -739,20 +1053,70 @@
 	 * point an image load, a video frame grab and every crop gesture funnel
 	 * through.
 	 */
-	const extractSourcePixels = () => {
-		const src = pic.sourceEl;
-		const w = imgWidth;
-		const h = imgHeight;
+	const extractSourcePixels = (picture: Picture = pic) => {
+		const src = picture.sourceEl;
+		// the frame is the source's own size: the crop moves the source inside it
+		const w = picture.srcWidth;
+		const h = picture.srcHeight;
 		if (!src || !w || !h) return;
-		const matte = pic.cutout.on ? pic.matteCanvas : null;
-		const frame = readFrame(src, srcWidth, srcHeight, view, w, h, matte);
+		const matte = picture.cutout.on ? picture.matteCanvas : null;
+		const frame = readFrame(src, w, h, picture.view, w, h, matte);
 		if (!frame) return;
-		pic.framePixels = frame.pixels;
-		pic.frameMatte = frame.matte;
-		pic.pixels = frame.matte
-			? cutPixels(frame.pixels, frame.matte, matteThreshold(pic.cutout.edge))
+		picture.framePixels = frame.pixels;
+		picture.frameMatte = frame.matte;
+		picture.pixelsW = w;
+		picture.pixelsH = h;
+		picture.pixels = frame.matte
+			? cutPixels(frame.pixels, frame.matte, matteThreshold(picture.cutout.edge))
 			: frame.pixels;
-		pic.previewBase = frame.previewBase;
+		picture.previewBase = frame.previewBase;
+	};
+
+	/**
+	 * A picture's image finished loading (see PicturePipeline). A fresh
+	 * source starts without the crop and cut-out of the one before it; a
+	 * copy or a restored picture keeps what it came with.
+	 */
+	const onPictureSource = (picture: Picture, img: HTMLImageElement) => {
+		const keep = picture.keepStateOnLoad;
+		picture.keepStateOnLoad = false;
+		if (!keep) {
+			if (pictures.length === 1) {
+				resetViewState();
+			} else {
+				// one of several: its own crop and cut-out start over, while the
+				// page and the stage stay as they are (a picture that just
+				// joined is about to be placed)
+				resetPictureView(picture);
+				if (picture === pic) {
+					cropInside = false;
+					livePlacement = null;
+					cropActive = false;
+					cropPending = false;
+				}
+			}
+		}
+		const hadWidth = picture.srcWidth;
+		const hadHeight = picture.srcHeight;
+		picture.sourceEl = img;
+		picture.srcWidth = img.width;
+		picture.srcHeight = img.height;
+		const page = resolvedFormat;
+		if (page && !keep) {
+			if (picture.needsPlacement || !hadWidth) {
+				Object.assign(picture.placement, startPlacement(picture, page));
+			} else {
+				// a new image in a placed picture: same spot and angle, fitted
+				// into the box the old one took
+				const boxH = (picture.placement.widthMm * hadHeight) / hadWidth;
+				picture.placement.widthMm = Math.min(
+					picture.placement.widthMm,
+					(boxH * img.width) / img.height
+				);
+			}
+		}
+		picture.needsPlacement = false;
+		extractSourcePixels(picture);
 	};
 
 	//***************************************************************
@@ -782,12 +1146,12 @@
 			cutoutJob.cancelFor(picture);
 			if (!picture.cutout.on) return;
 			picture.cutout.on = false;
-			extractSourcePixels();
+			extractSourcePixels(picture);
 			return;
 		}
 		if (!picture.matte && !(await cutoutJob.run(picture))) return;
 		picture.cutout.on = true;
-		extractSourcePixels();
+		extractSourcePixels(picture);
 		// show what was cut for a moment, like an adjust slider would
 		noteAdjust();
 	};
@@ -843,8 +1207,12 @@
 		if (!ctx) return;
 		const w = canvas.width;
 		const h = canvas.height;
-		const out = w / imgWidth; // canvas px per frame px
+		const out = w / imgWidth; // canvas px per sheet px
 		ctx.setTransform(1, 0, 0, 1, 0, 0);
+		if (resolvedFormat) {
+			drawPagePreview(ctx, src, w, h, out, withGrid);
+			return;
+		}
 		ctx.fillStyle = '#FFFEF7'; // the render's warm paper white
 		ctx.fillRect(0, 0, w, h);
 		const m = viewMatrix(view, imgWidth, imgHeight, out);
@@ -895,24 +1263,226 @@
 		ctx.strokeRect(line / 2, line / 2, w - line, h - line);
 	};
 
-	/** client coords -> frame coords, via the crop canvas's on-screen box */
+	// the other pictures of the page as they stand, drawn once per gesture
+	let backdropCanvas: HTMLCanvasElement | null = null;
+	const buildBackdrop = () => {
+		const canvas = (backdropCanvas ??= document.createElement('canvas'));
+		if (canvas.width !== imgWidth) canvas.width = imgWidth;
+		if (canvas.height !== imgHeight) canvas.height = imgHeight;
+		const ctx = canvas.getContext('2d');
+		if (!ctx) return;
+		ctx.globalCompositeOperation = 'source-over';
+		ctx.globalAlpha = 1;
+		ctx.fillStyle = PAPER_COLOR;
+		ctx.fillRect(0, 0, canvas.width, canvas.height);
+		setInkStyle(ctx);
+		for (const picture of pictures) {
+			if (picture === pic) continue;
+			for (const layer of picture.lines) strokeLayer(ctx, layer);
+		}
+	};
+
+	/**
+	 * The page while its selected picture is moved or cropped: the other
+	 * pictures as they stand, and this one following the gesture. Moved, it
+	 * shows its own lines, which were hatched in its frame and only need the
+	 * new placement. Cropped, it shows the source inside its frame.
+	 */
+	const drawPagePreview = (
+		ctx: CanvasRenderingContext2D,
+		src: NonNullable<Picture['sourceEl']>,
+		w: number,
+		h: number,
+		out: number,
+		withGrid: boolean
+	) => {
+		if (backdropCanvas && backdropCanvas.width === imgWidth) {
+			ctx.drawImage(backdropCanvas, 0, 0, w, h);
+		} else {
+			ctx.fillStyle = PAPER_COLOR;
+			ctx.fillRect(0, 0, w, h);
+		}
+		const inset = marginPx * out;
+		const m = placementMatrix(placementNow, srcWidth, srcHeight, sheetPxPerMm * out);
+		const linesFit = pic.frameComplete && pic.frameLinesW === srcWidth;
+		ctx.save();
+		// what the page cuts off stays off
+		ctx.beginPath();
+		ctx.rect(inset, inset, w - 2 * inset, h - 2 * inset);
+		ctx.clip();
+		ctx.setTransform(m.a, m.b, m.c, m.d, m.e, m.f);
+		if (cropInside || !linesFit) {
+			ctx.beginPath();
+			ctx.rect(0, 0, srcWidth, srcHeight);
+			ctx.clip();
+			const v = viewMatrix(view, srcWidth, srcHeight);
+			ctx.transform(v.a, v.b, v.c, v.d, v.e, v.f);
+			ctx.drawImage(src, 0, 0, srcWidth, srcHeight);
+		} else {
+			setInkStyle(ctx);
+			for (const layer of pic.frameLines) strokeLayer(ctx, layer);
+		}
+		ctx.restore();
+		if (!withGrid) return;
+		const line = Math.max(1, w / 600);
+		if (cropInside) {
+			// rule-of-thirds over the picture's own frame
+			ctx.save();
+			ctx.setTransform(m.a, m.b, m.c, m.d, m.e, m.f);
+			ctx.lineWidth = line / Math.hypot(m.a, m.b);
+			ctx.strokeStyle = 'rgba(26, 32, 44, 0.3)';
+			ctx.beginPath();
+			for (const t of [1 / 3, 2 / 3]) {
+				ctx.moveTo(srcWidth * t, 0);
+				ctx.lineTo(srcWidth * t, srcHeight);
+				ctx.moveTo(0, srcHeight * t);
+				ctx.lineTo(srcWidth, srcHeight * t);
+			}
+			ctx.stroke();
+			ctx.restore();
+		}
+		// the drawable area inside the page's margin
+		if (inset > 0) {
+			ctx.lineWidth = line;
+			ctx.strokeStyle = 'rgba(26, 32, 44, 0.45)';
+			ctx.strokeRect(inset, inset, w - 2 * inset, h - 2 * inset);
+		}
+	};
+
+	/** client coords -> sheet px, via whichever render surface is laid out */
+	const clientToSheet = (clientX: number, clientY: number): Point | null => {
+		if (!imgWidth) return null;
+		for (const el of [cropCanvas, hatchCanvas, adjustCanvas]) {
+			if (!el) continue;
+			const rect = el.getBoundingClientRect();
+			if (!rect.width || !rect.height) continue;
+			return {
+				x: ((clientX - rect.left) / rect.width) * imgWidth,
+				y: ((clientY - rect.top) / rect.height) * imgHeight
+			};
+		}
+		return null;
+	};
+
+	/** client coords -> mm on the page; null without a page */
+	const pageMm = (clientX: number, clientY: number): Point | null => {
+		const q = sheetPxPerMm ? clientToSheet(clientX, clientY) : null;
+		return q ? { x: q.x / sheetPxPerMm, y: q.y / sheetPxPerMm } : null;
+	};
+
+	/** client coords -> the selected picture's frame px (on a page: through its placement) */
 	const clientToFrame = (clientX: number, clientY: number): Point | null => {
-		const el = cropCanvas;
-		if (!el || !imgWidth) return null;
-		const rect = el.getBoundingClientRect();
-		if (!rect.width || !rect.height) return null;
-		return {
-			x: ((clientX - rect.left) / rect.width) * imgWidth,
-			y: ((clientY - rect.top) / rect.height) * imgHeight
+		const q = clientToSheet(clientX, clientY);
+		if (!q || !sheetPxPerMm) return q;
+		const m = placementMatrix(pic.placement, srcWidth, srcHeight, sheetPxPerMm);
+		return applyAffine(invertAffine(m), q.x, q.y);
+	};
+
+	/** the topmost picture under a point of the page */
+	const pictureAt = (at: Point): Picture | null => {
+		for (let i = pictures.length - 1; i >= 0; i--) {
+			const picture = pictures[i];
+			if (!picture.srcWidth) continue;
+			const placement = picture === pic ? placementNow : picture.placement;
+			if (pointInPlacement(placement, picture.srcWidth, picture.srcHeight, at.x, at.y)) {
+				return picture;
+			}
+		}
+		return null;
+	};
+
+	// The handles of the selected picture while it is being placed: one on
+	// each corner to size it, one on a short arm above its top edge to turn
+	// it. They are drawn by the overlay in the markup and found here.
+	const HANDLE_PX = 5; // radius on screen
+	const HANDLE_REACH_PX = 13; // how close a press has to land
+	const ROTATE_ARM_PX = 26;
+	type HandleGrab = { kind: 'corner'; corner: number } | { kind: 'rotate' } | { kind: 'body' };
+	// what the press in flight took hold of; null on bare paper
+	let handleGrab: HandleGrab | null = null;
+
+	/** mm of page per css px on screen right now */
+	const mmPerScreenPx = (): number => {
+		const page = resolvedFormat;
+		if (!page) return 0;
+		for (const el of [cropCanvas, hatchCanvas, adjustCanvas]) {
+			const width = el?.getBoundingClientRect().width;
+			if (width) return page.wMm / width;
+		}
+		return 0;
+	};
+
+	const handlePoints = (placement: Placement, mmPerPx: number) => {
+		const corners = placementCornersMm(placement, srcWidth, srcHeight);
+		const top = { x: (corners[0].x + corners[1].x) / 2, y: (corners[0].y + corners[1].y) / 2 };
+		const arm = ROTATE_ARM_PX * mmPerPx;
+		// straight out of the top edge, away from the center
+		const rotate = {
+			x: top.x + Math.sin(placement.rotation) * arm,
+			y: top.y - Math.cos(placement.rotation) * arm
 		};
+		return { corners, top, rotate };
+	};
+
+	const handleAt = (at: Point): HandleGrab | null => {
+		const mmPerPx = mmPerScreenPx();
+		if (!mmPerPx) return null;
+		const reach = HANDLE_REACH_PX * mmPerPx;
+		const { corners, rotate } = handlePoints(placementNow, mmPerPx);
+		if (Math.hypot(at.x - rotate.x, at.y - rotate.y) <= reach) return { kind: 'rotate' };
+		const corner = corners.findIndex((c) => Math.hypot(at.x - c.x, at.y - c.y) <= reach);
+		return corner >= 0 ? { kind: 'corner', corner } : null;
 	};
 
 	const engageCrop = () => {
 		if (cropActive) return;
+		if (resolvedFormat) buildBackdrop();
+		if (placing) livePlacement = { ...pic.placement };
 		cropActive = true;
 		// the crop canvas must be laid out before clientToFrame can measure it
 		flushSync();
 		drawCropPreview(true);
+	};
+
+	/** one step of a placement gesture, in page mm */
+	const stepPlacement = (delta: { k: number; dphi: number; from: Point; to: Point }) => {
+		const page = resolvedFormat;
+		const base = livePlacement;
+		if (!page || !base) return;
+		livePlacement = applyPlacementGesture(base, delta, srcWidth, srcHeight, page.wMm, page.hMm);
+	};
+
+	/** a mouse or pen drag in placing mode: a handle, or the picture itself */
+	const dragPlacement = (prev: Point, cur: Point) => {
+		const from = pageMm(prev.x, prev.y);
+		const to = pageMm(cur.x, cur.y);
+		const base = livePlacement;
+		if (!from || !to || !base || !handleGrab) return;
+		if (handleGrab.kind === 'corner') {
+			livePlacement = resizeFromCorner(base, srcWidth, srcHeight, handleGrab.corner, to.x, to.y);
+		} else if (handleGrab.kind === 'rotate') {
+			livePlacement = { ...base, rotation: snapAngle(rotationFromHandle(base, to.x, to.y)) };
+		} else {
+			stepPlacement({ k: 1, dphi: 0, from, to });
+		}
+		scheduleCropDraw();
+	};
+
+	/** arrow keys: move the selected picture by whole millimeters */
+	const nudgePlacement = (dxMm: number, dyMm: number) => {
+		const page = resolvedFormat;
+		if (!page) return;
+		Object.assign(
+			pic.placement,
+			applyPlacementGesture(
+				pic.placement,
+				{ k: 1, dphi: 0, from: { x: 0, y: 0 }, to: { x: dxMm, y: dyMm } },
+				srcWidth,
+				srcHeight,
+				page.wMm,
+				page.hMm
+			)
+		);
 	};
 
 	const scheduleCropDraw = () => {
@@ -923,21 +1493,65 @@
 		});
 	};
 
-	// gesture over -> reframed pixels into the pipeline; the gridless crop
-	// preview stays parked (cropPending) until the fresh render lands
+	// gesture over -> into the pipeline: a moved picture takes its new
+	// placement, a crop re-reads its pixels. The gridless preview stays
+	// parked (cropPending) until the fresh render lands
 	const commitView = () => {
 		clearTimeout(cropIdleTimer);
+		if (livePlacement) {
+			commitPlacement();
+			return;
+		}
 		cropPending = true;
 		cropActive = false;
 		extractSourcePixels();
 		drawCropPreview(false);
 	};
 
+	const commitPlacement = () => {
+		const next = livePlacement;
+		livePlacement = null;
+		handleGrab = null;
+		cropActive = false;
+		// nothing moved: the render on the sheet still stands
+		if (!next || placementsEqual(next, pic.placement)) return;
+		cropPending = true;
+		Object.assign(pic.placement, next);
+		drawCropPreview(false);
+	};
+
 	const resetView = () => {
+		if (placing) {
+			if (!fittedPlacement || placementIsDefault) return;
+			livePlacement = null;
+			gestureEngaged = false;
+			Object.assign(pic.placement, fittedPlacement);
+			return;
+		}
 		if (viewIsDefault) return;
 		Object.assign(view, defaultView);
 		gestureEngaged = false;
 		commitView();
+	};
+
+	// a picture just picked on the stage shows its outline for a moment
+	let selectionFlash = $state(false);
+	let flashTimer: ReturnType<typeof setTimeout> | undefined;
+
+	const selectPicture = (id: string) => {
+		if (id === selectedId || !pictures.some((picture) => picture.id === id)) return;
+		// a gesture still waiting out its pause belongs to the picture it moved
+		clearTimeout(cropIdleTimer);
+		if (cropActive) commitView();
+		cropInside = false;
+		adjustActive = false;
+		previewHeld = false;
+		selectedId = id;
+		// the preset select says what the selected picture was set to: unknown here
+		selectedPreset = '';
+		selectionFlash = true;
+		clearTimeout(flashTimer);
+		flashTimer = setTimeout(() => (selectionFlash = false), 1400);
 	};
 
 	/**
@@ -1026,8 +1640,19 @@
 			// a reframe still waiting out its wheel pause lands now
 			clearTimeout(cropIdleTimer);
 			if (cropActive) commitView();
+			cropInside = false;
 		}
 		stageMode = mode;
+	};
+
+	/** on a page: hand reposition's gestures to the crop inside the picture, or back */
+	const setCropInside = (on: boolean) => {
+		if (!resolvedFormat || stageMode !== 'reposition' || on === cropInside) return;
+		clearTimeout(cropIdleTimer);
+		if (cropActive) commitView();
+		activePointers.clear();
+		gestureEngaged = false;
+		cropInside = on;
 	};
 
 	const toggleStageMode = () => setStageMode(stageMode === 'inspect' ? 'reposition' : 'inspect');
@@ -1050,7 +1675,26 @@
 		}
 		if (!pic.sourceEl) return;
 		if (event.key === 'Escape') {
-			if (stageMode === 'reposition') setStageMode('inspect');
+			// one step back at a time: out of the crop, then out of reposition
+			if (cropInside) setCropInside(false);
+			else if (stageMode === 'reposition') setStageMode('inspect');
+			return;
+		}
+		if (
+			placing &&
+			event.key.startsWith('Arrow') &&
+			!event.ctrlKey &&
+			!event.metaKey &&
+			!event.altKey &&
+			// arrows on a focused slider, select or text field belong to it
+			!(event.target instanceof HTMLInputElement) &&
+			!typingTarget(event.target)
+		) {
+			const step = event.shiftKey ? 10 : 1;
+			const dx = event.key === 'ArrowLeft' ? -step : event.key === 'ArrowRight' ? step : 0;
+			const dy = event.key === 'ArrowUp' ? -step : event.key === 'ArrowDown' ? step : 0;
+			event.preventDefault();
+			nudgePlacement(dx, dy);
 			return;
 		}
 		if (event.key !== 'r' && event.key !== 'R') return;
@@ -1072,15 +1716,56 @@
 		(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
 		activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
 		clearTimeout(cropIdleTimer);
+		press =
+			activePointers.size === 1
+				? { id: event.pointerId, x: event.clientX, y: event.clientY, picked: false }
+				: null;
+		if (placing && activePointers.size === 1 && event.pointerType !== 'touch') {
+			grabForPlacing(event);
+		}
 		// two fingers engage immediately; mouse/pen wait for a real move so a
 		// plain click stays a click. One finger alone belongs to page scroll.
 		if (activePointers.size === 2) {
 			gestureEngaged = true;
 			if (stageMode === 'reposition') {
-				touchRawRotation = view.rotation;
+				touchRawRotation = placing ? placementNow.rotation : view.rotation;
 				engageCrop();
 			}
 		}
+	};
+
+	// the press in flight, while it can still turn out to be a plain click
+	let press: { id: number; x: number; y: number; picked: boolean } | null = null;
+
+	/**
+	 * A press in placing mode takes hold of a handle of the selected picture,
+	 * of that picture itself, or of the topmost other picture under it,
+	 * which it selects. On bare paper it holds nothing and a drag does nothing.
+	 */
+	const grabForPlacing = (event: PointerEvent) => {
+		handleGrab = null;
+		const at = pageMm(event.clientX, event.clientY);
+		if (!at) return;
+		handleGrab = handleAt(at);
+		if (handleGrab) return;
+		const onSelected = pointInPlacement(placementNow, srcWidth, srcHeight, at.x, at.y);
+		const hit = onSelected ? pic : pictureAt(at);
+		if (!hit) return;
+		if (hit !== pic) {
+			selectPicture(hit.id);
+			if (press) press.picked = true;
+		}
+		handleGrab = { kind: 'body' };
+	};
+
+	/** a plain click on a page with several pictures picks the topmost one under it */
+	const stageClick = (event: PointerEvent, picked: boolean) => {
+		// a wheel gesture still waiting out its pause lands now
+		if (cropActive && stageMode === 'reposition') commitView();
+		if (!resolvedFormat || pictures.length < 2 || picked || cropInside) return;
+		const at = pageMm(event.clientX, event.clientY);
+		const top = at ? pictureAt(at) : null;
+		if (top && top !== pic) selectPicture(top.id);
 	};
 
 	const onStagePointerMove = (event: PointerEvent) => {
@@ -1105,13 +1790,26 @@
 				setInspect(pinchInspect(inspect, from, to, k, geo), geo);
 				return;
 			}
+			if (placing) {
+				// two fingers move, size and turn the picture on its page
+				const a0 = pageMm(prev.x, prev.y);
+				const b0 = pageMm(other[1].x, other[1].y);
+				const a1 = pageMm(cur.x, cur.y);
+				if (!a0 || !b0 || !a1 || !livePlacement) return;
+				const delta = gestureBetween(a0, b0, a1, b0);
+				stepPlacement(delta);
+				touchRawRotation += delta.dphi;
+				livePlacement = { ...livePlacement, rotation: snapAngle(touchRawRotation) };
+				scheduleCropDraw();
+				return;
+			}
 			// two fingers: pan + pinch zoom + twist in one similarity step
 			const a0 = clientToFrame(prev.x, prev.y);
 			const b0 = clientToFrame(other[1].x, other[1].y);
 			const a1 = clientToFrame(cur.x, cur.y);
 			if (!a0 || !b0 || !a1) return;
 			const delta = gestureBetween(a0, b0, a1, b0);
-			const next = applyGesture(view, delta, imgWidth, imgHeight, srcWidth, srcHeight);
+			const next = applyGesture(view, delta, srcWidth, srcHeight, srcWidth, srcHeight);
 			// touch rotation snaps near the quarter turns, but the raw angle
 			// keeps accumulating so a deliberate tilt can escape the snap
 			touchRawRotation += delta.dphi;
@@ -1133,8 +1831,14 @@
 			return;
 		}
 		if (!gestureEngaged && Math.hypot(cur.x - prev.x, cur.y - prev.y) < 2) return;
+		if (placing && !handleGrab) {
+			// the press landed on bare paper: nothing to drag
+			activePointers.set(event.pointerId, cur);
+			return;
+		}
 		if (!gestureEngaged) {
 			gestureEngaged = true;
+			press = null;
 			if (stageMode === 'reposition') engageCrop();
 		}
 		activePointers.set(event.pointerId, cur);
@@ -1143,12 +1847,16 @@
 			if (geo) setInspect(panInspect(inspect, cur.x - prev.x, cur.y - prev.y, geo), geo);
 			return;
 		}
+		if (placing) {
+			dragPlacement(prev, cur);
+			return;
+		}
 		const from = clientToFrame(prev.x, prev.y);
 		const to = clientToFrame(cur.x, cur.y);
 		if (!from || !to) return;
 		Object.assign(
 			view,
-			applyGesture(view, { k: 1, dphi: 0, from, to }, imgWidth, imgHeight, srcWidth, srcHeight)
+			applyGesture(view, { k: 1, dphi: 0, from, to }, srcWidth, srcHeight, srcWidth, srcHeight)
 		);
 		scheduleCropDraw();
 	};
@@ -1157,7 +1865,18 @@
 		if (!activePointers.delete(event.pointerId)) return;
 		const ended =
 			event.pointerType === 'touch' ? activePointers.size < 2 : activePointers.size === 0;
-		if (!ended || !gestureEngaged) return;
+		const clicked =
+			press !== null &&
+			press.id === event.pointerId &&
+			event.type === 'pointerup' &&
+			Math.hypot(event.clientX - press.x, event.clientY - press.y) < 6;
+		const picked = press?.picked ?? false;
+		if (press?.id === event.pointerId) press = null;
+		if (!gestureEngaged) {
+			if (clicked) stageClick(event, picked);
+			return;
+		}
+		if (!ended) return;
 		gestureEngaged = false;
 		if (stageMode === 'reposition') commitView();
 		// the redraw skipped the moving view: it is due once this one rests
@@ -1167,6 +1886,15 @@
 	const onStageDblClick = (event: MouseEvent) => {
 		if (!pic.sourceEl || !gestureTarget(event)) return;
 		if (stageMode === 'reposition') {
+			if (placing) {
+				// into the picture: the same gestures now crop it
+				const at = pageMm(event.clientX, event.clientY);
+				if (at && pointInPlacement(pic.placement, srcWidth, srcHeight, at.x, at.y)) {
+					event.preventDefault();
+					setCropInside(true);
+				}
+				return;
+			}
 			if (viewIsDefault) return;
 			event.preventDefault();
 			resetView();
@@ -1204,13 +1932,26 @@
 			return;
 		}
 		engageCrop();
-		if (rotate) {
+		if (placing) {
+			const center = { x: placementNow.cxMm, y: placementNow.cyMm };
+			if (rotate) {
+				// ⌥ + wheel turns the picture around its own center
+				stepPlacement({ k: 1, dphi: -delta * VIEW_WHEEL_ROTATE, from: center, to: center });
+			} else {
+				// sized around the pointer while it is on the picture, else around its center
+				const at = pageMm(event.clientX, event.clientY);
+				const on = at && pointInPlacement(placementNow, srcWidth, srcHeight, at.x, at.y);
+				const q = at && on ? at : center;
+				const k = Math.exp(-delta * (pinch ? VIEW_PINCH_ZOOM : VIEW_WHEEL_ZOOM));
+				stepPlacement({ k, dphi: 0, from: q, to: q });
+			}
+		} else if (rotate) {
 			// ⌥ + wheel turns the image around the frame center
-			const c = { x: imgWidth / 2, y: imgHeight / 2 };
+			const c = { x: srcWidth / 2, y: srcHeight / 2 };
 			const dphi = -delta * VIEW_WHEEL_ROTATE;
 			Object.assign(
 				view,
-				applyGesture(view, { k: 1, dphi, from: c, to: c }, imgWidth, imgHeight, srcWidth, srcHeight)
+				applyGesture(view, { k: 1, dphi, from: c, to: c }, srcWidth, srcHeight, srcWidth, srcHeight)
 			);
 		} else {
 			const q = clientToFrame(event.clientX, event.clientY);
@@ -1218,7 +1959,7 @@
 			const k = Math.exp(-delta * (pinch ? VIEW_PINCH_ZOOM : VIEW_WHEEL_ZOOM));
 			Object.assign(
 				view,
-				applyGesture(view, { k, dphi: 0, from: q, to: q }, imgWidth, imgHeight, srcWidth, srcHeight)
+				applyGesture(view, { k, dphi: 0, from: q, to: q }, srcWidth, srcHeight, srcWidth, srcHeight)
 			);
 		}
 		scheduleCropDraw();
@@ -1270,11 +2011,17 @@
 				if (geo && at) setInspect(zoomInspectAt(inspect, at, k, geo), geo);
 				return;
 			}
-			const q = clientToFrame(g.clientX, g.clientY) ?? { x: imgWidth / 2, y: imgHeight / 2 };
-			Object.assign(
-				view,
-				applyGesture(view, { k, dphi, from: q, to: q }, imgWidth, imgHeight, srcWidth, srcHeight)
-			);
+			if (stageMode === 'reposition') engageCrop();
+			if (placing) {
+				const q = pageMm(g.clientX, g.clientY) ?? { x: placementNow.cxMm, y: placementNow.cyMm };
+				stepPlacement({ k, dphi, from: q, to: q });
+			} else {
+				const q = clientToFrame(g.clientX, g.clientY) ?? { x: srcWidth / 2, y: srcHeight / 2 };
+				Object.assign(
+					view,
+					applyGesture(view, { k, dphi, from: q, to: q }, srcWidth, srcHeight, srcWidth, srcHeight)
+				);
+			}
 			scheduleCropDraw();
 			clearTimeout(cropIdleTimer);
 			cropIdleTimer = setTimeout(commitView, VIEW_COMMIT_MS);
@@ -1302,18 +2049,40 @@
 		return deg === 0 ? zoom : `${zoom} ∠${deg}°`;
 	});
 
+	const placementBadge = $derived.by(() => {
+		const width = `${Math.round(placementNow.widthMm)} mm`;
+		let deg = Math.round((placementNow.rotation * 180) / Math.PI) % 360;
+		if (deg > 180) deg -= 360;
+		if (deg <= -180) deg += 360;
+		return deg === 0 ? width : `${width} ∠${deg}°`;
+	});
+
 	const INSPECT_TIP =
 		'zoom into the artwork: scroll to zoom · drag to move around · double-click to zoom in or back out. On touch, pinch with two fingers. Nothing re-renders.';
 	const CROP_TIP =
 		'reframe the input: drag to move · scroll to zoom · ⌥ scroll to rotate · double-click for the full image. On touch, drag/pinch/twist with two fingers.';
+	const PLACE_TIP =
+		'place the picture on the page: drag to move · scroll or pull a corner to size · ⌥ scroll or pull the top handle to turn · arrow keys nudge · double-click to crop inside it. On touch, drag/pinch/twist with two fingers.';
 	// no hint while zoomed in: it would pop up right over the spot being looked at
 	const stageTip = $derived(
-		stageMode === 'reposition' ? CROP_TIP : inspectZoomed ? null : INSPECT_TIP
+		stageMode === 'reposition'
+			? placing
+				? PLACE_TIP
+				: CROP_TIP
+			: inspectZoomed
+				? null
+				: INSPECT_TIP
 	);
 	const MODE_TIPS: Record<StageMode, string> = {
 		inspect: 'inspect: zoom into the artwork',
 		reposition: 'reposition: move, zoom and rotate the input'
 	};
+	const modeLabel = (mode: StageMode): string =>
+		mode === 'reposition' && resolvedFormat
+			? 'reposition: move, size and turn the picture on its page'
+			: MODE_TIPS[mode];
+	const CROP_INSIDE_TIP =
+		'crop inside the picture: the gestures now move, zoom and rotate the image within its frame (Esc or this button to go back to placing it)';
 
 	//***************************************************************
 	// 													ZOOMED LINES
@@ -1355,7 +2124,10 @@
 		const geo = sharpWanted ? stageGeometry() : null;
 		// lines from before a re-render stay up if they already were, but are
 		// not brought back over the render in progress
-		if (!canvas || !geo || !pic.linesW || (pic.stale && !sharpShown)) {
+		// every picture's lines have to be made for the sheet as it is now
+		const current = pictures.every((picture) => picture.linesW === imgWidth);
+		const stale = pictures.some((picture) => picture.stale);
+		if (!canvas || !geo || !imgWidth || !current || (stale && !sharpShown)) {
 			hideSharp();
 			return;
 		}
@@ -1365,7 +2137,7 @@
 			Math.sqrt(SHARP_MAX_PX / (geo.vw * geo.vh))
 		);
 		const view: InspectView = { z: inspect.z, x: inspect.x, y: inspect.y };
-		const map = sharpMapping(view, geo, pic.linesW, dpr);
+		const map = sharpMapping(view, geo, imgWidth, dpr);
 		// the bitmap still has a pixel or more for every screen pixel: a
 		// redraw could not add detail
 		if (map.scale <= 1) {
@@ -1385,17 +2157,19 @@
 		// from here on the context draws in frame px, like the pipeline
 		ctx.setTransform(map.scale, 0, 0, map.scale, map.tx, map.ty);
 		ctx.fillStyle = PAPER_COLOR;
-		ctx.fillRect(0, 0, pic.linesW, pic.linesH);
+		ctx.fillRect(0, 0, imgWidth, imgHeight);
 		ctx.save();
 		// the bitmap cuts its round caps off at the sheet's edge: same here
 		ctx.beginPath();
-		ctx.rect(0, 0, pic.linesW, pic.linesH);
+		ctx.rect(0, 0, imgWidth, imgHeight);
 		ctx.clip();
 		setInkStyle(ctx);
-		for (const layer of pic.lines) {
-			// a stroke reaches half a pen width beyond its own line
-			const reach = layer.penWidthPx / 2;
-			strokeLayerIn(ctx, layer, map.x0 - reach, map.y0 - reach, map.x1 + reach, map.y1 + reach);
+		for (const picture of pictures) {
+			for (const layer of picture.lines) {
+				// a stroke reaches half a pen width beyond its own line
+				const reach = layer.penWidthPx / 2;
+				strokeLayerIn(ctx, layer, map.x0 - reach, map.y0 - reach, map.x1 + reach, map.y1 + reach);
+			}
 		}
 		ctx.restore();
 		sharpDrawn = { view, geo };
@@ -1412,7 +2186,7 @@
 		const wanted = sharpWanted;
 		const view: InspectView = { z: inspect.z, x: inspect.x, y: inspect.y };
 		const box = { w: stageBox.w, h: stageBox.h };
-		void pic.hatchVersion;
+		void hatchVersion;
 		void viewAnimating;
 		untrack(() => {
 			clearTimeout(sharpTimer);
@@ -1430,6 +2204,55 @@
 				drawSharp();
 			}
 		});
+	});
+
+	// Where the fitted sheet sits in the stage, for the overlay that outlines
+	// the selected picture. Measured off the surface on show, again whenever
+	// the stage, the sheet's shape or that surface changes.
+	let sheetBox: { ox: number; oy: number; w: number; h: number } | null = $state.raw(null);
+	$effect(() => {
+		const key = [
+			stageBox.w,
+			stageBox.h,
+			imgWidth,
+			imgHeight,
+			hatchReady,
+			showCropPreview,
+			showAdjustPreview,
+			stageMode
+		].join();
+		const geo = key && resolvedFormat ? untrack(stageGeometry) : null;
+		sheetBox = geo ? { ox: geo.ox, oy: geo.oy, w: geo.w, h: geo.h } : null;
+	});
+	// the selected picture's outline and handles, in page mm
+	const overlay = $derived.by(() => {
+		const page = resolvedFormat;
+		const box = sheetBox;
+		if (!page || !box || !srcWidth || showAdjustPreview) return null;
+		if (stageMode !== 'reposition' && !selectionFlash) return null;
+		const mmPerPx = page.wMm / box.w;
+		const { corners, top, rotate } = handlePoints(placementNow, mmPerPx);
+		const points = (list: Point[]) => list.map((c) => `${c.x},${c.y}`).join(' ');
+		return {
+			page,
+			box,
+			outline: points(corners),
+			corners,
+			top,
+			rotate,
+			r: HANDLE_PX * mmPerPx,
+			// the others, faintly, while pictures are being placed
+			others: placing
+				? pictures
+						.filter((picture) => picture !== pic && picture.srcWidth)
+						.map((picture) => ({
+							id: picture.id,
+							outline: points(
+								placementCornersMm(picture.placement, picture.srcWidth, picture.srcHeight)
+							)
+						}))
+				: []
+		};
 	});
 
 	// stage resized (window, pane, the mobile address bar): the fit changes
@@ -1452,26 +2275,21 @@
 	// 														PIPELINE
 	//***************************************************************
 
-	// 1. image -> source drawable + pixels (through the crop view)
-	$effect(() => {
-		const src = inputImage;
-		if (!src || typeof window === 'undefined') return;
-		pic.hatchReady = false;
-		const img = new Image();
-		img.onload = () => {
-			// a newer source (another image, or a video frame) won the race
-			if (inputImage !== src) return;
-			resetViewState();
-			pic.sourceEl = img;
-			pic.srcWidth = img.width;
-			pic.srcHeight = img.height;
-			extractSourcePixels();
-		};
-		img.src = src;
-	});
+	// 1. image -> source drawable + pixels (through the crop view): every
+	// picture's pipeline loads its own image and hands it to onPictureSource
 
 	// how much of its color the removed background keeps in the preview
 	const CUT_PREVIEW_KEEP = 0.22;
+	// the adjusted picture as a bitmap, to draw at its place on a page
+	let adjustScratch: HTMLCanvasElement | null = null;
+	// the adjust preview's canvas: the picture's own preview size, or the
+	// page in small when there is one
+	const adjustSize = $derived.by(() => {
+		if (!previewBase) return { w: 0, h: 0 };
+		if (!resolvedFormat || !imgWidth) return { w: previewBase.w, h: previewBase.h };
+		const w = Math.min(imgWidth, 1400);
+		return { w, h: Math.max(1, Math.round((w * imgHeight) / imgWidth)) };
+	});
 
 	// 1b. adjust preview: draw the adjusted source while sliders are active
 	// or the input thumb is held down
@@ -1485,6 +2303,9 @@
 		};
 		const base = previewBase;
 		const canvas = adjustCanvas;
+		// real reads: on a page the preview is drawn where the picture sits
+		const sheetW = resolvedFormat ? imgWidth : 0;
+		const placement = resolvedFormat ? { ...pic.placement } : null;
 		if (!showAdjustPreview || !base || !canvas) return;
 		const { r, g, b } = isNeutralAdjustment(adjustments)
 			? base
@@ -1501,7 +2322,10 @@
 			// where the frame holds no picture the paper stays as it is:
 			// the adjustments have nothing to change there
 			if (alpha !== null && alpha[i] < 0.5) {
-				data[p] = data[p + 1] = data[p + 2] = data[p + 3] = 255;
+				data[p] = 255;
+				data[p + 1] = 254;
+				data[p + 2] = 247;
+				data[p + 3] = 255;
 				continue;
 			}
 			// what the cut-out removes stays visible, washed out towards paper
@@ -1511,18 +2335,40 @@
 			data[p + 2] = (b[i] * keep + 1 - keep) * 255;
 			data[p + 3] = 255;
 		}
-		ctx.putImageData(imageData, 0, 0);
+		if (!placement || !sheetW) {
+			ctx.putImageData(imageData, 0, 0);
+			return;
+		}
+		// the page in small, bare, with the adjusted picture at its place
+		const scratch = (adjustScratch ??= document.createElement('canvas'));
+		if (scratch.width !== base.w) scratch.width = base.w;
+		if (scratch.height !== base.h) scratch.height = base.h;
+		scratch.getContext('2d')?.putImageData(imageData, 0, 0);
+		const out = canvas.width / sheetW;
+		const inset = marginPx * out;
+		ctx.setTransform(1, 0, 0, 1, 0, 0);
+		ctx.fillStyle = PAPER_COLOR;
+		ctx.fillRect(0, 0, canvas.width, canvas.height);
+		ctx.save();
+		ctx.beginPath();
+		ctx.rect(inset, inset, canvas.width - 2 * inset, canvas.height - 2 * inset);
+		ctx.clip();
+		const m = placementMatrix(placement, base.w, base.h, sheetPxPerMm * out);
+		ctx.setTransform(m.a, m.b, m.c, m.d, m.e, m.f);
+		ctx.drawImage(scratch, 0, 0);
+		ctx.restore();
 	});
 
 	// 2-4. cell grid, color adjust, segmentation and hatching run per picture,
 	// in the PicturePipeline component at the top of the markup
 
-	// 5. the picture's lines -> the visible canvas. A hatch pass hands its
-	// layers over one at a time; every arrival redraws the sheet from bare
-	// paper, so the render fills up layer by layer and ends complete.
+	// 5. the pictures' lines -> the visible canvas, bottom of the stack
+	// first. A hatch pass hands its layers over one at a time; every arrival
+	// redraws the sheet from bare paper, so the render fills up layer by
+	// layer and ends complete.
 	$effect(() => {
 		const canvas = hatchCanvas;
-		const lines = pic.lines;
+		const lines = pictures.flatMap((picture) => picture.lines);
 		// real reads: a reshaped frame clears the canvas, so draw again
 		const w = imgWidth;
 		const h = imgHeight;
@@ -1540,8 +2386,8 @@
 	// a finished hatch pass reflects the latest committed view: the parked
 	// crop preview (if any) can hand back to the render
 	$effect(() => {
-		void pic.hatchVersion;
-		cropPending = false;
+		// a real read, also when nothing was pending
+		if (hatchVersion >= 0) cropPending = false;
 	});
 
 	//***************************************************************
@@ -1576,25 +2422,28 @@
 		void status.hatchMs;
 		void status.lines;
 		const config: PlotterConfig = JSON.parse(JSON.stringify(plotter));
-		if (!hatchReady || !imgWidth) {
+		if (!allHatched || !imgWidth) {
 			plotEstimate = null;
 			return;
 		}
 		const pxPerMm = imgWidth / outputWidthEff;
-		const perLayer = layers
-			.filter((layer) => layer.enabled)
-			.map((layer) => {
-				const hatched = pic.lines.find((entry) => entry.layerId === layer.id);
-				// wobbled lines are estimated on their real polyline geometry:
-				// longer path, more corners, honest plot time
-				const segmentLists = hatched
-					? (hatched.polylines?.map(polylinesToSegments) ?? hatched.segments)
-					: [];
-				return {
-					name: layer.name,
-					seconds: estimateLayerPlotTime(segmentLists, pxPerMm, config).seconds
-				};
-			});
+		const several = pictures.length > 1;
+		const perLayer = pictures.flatMap((picture, index) =>
+			picture.layers
+				.filter((layer) => layer.enabled)
+				.map((layer) => {
+					const hatched = picture.lines.find((entry) => entry.layerId === layer.id);
+					// wobbled lines are estimated on their real polyline geometry:
+					// longer path, more corners, honest plot time
+					const segmentLists = hatched
+						? (hatched.polylines?.map(polylinesToSegments) ?? hatched.segments)
+						: [];
+					return {
+						name: several ? `${index + 1}·${layer.name}` : layer.name,
+						seconds: estimateLayerPlotTime(segmentLists, pxPerMm, config).seconds
+					};
+				})
+		);
 		plotEstimate = {
 			seconds: perLayer.reduce((sum, layer) => sum + layer.seconds, 0),
 			perLayer
@@ -1608,7 +2457,7 @@
 			const breakdown = plotEstimate.perLayer
 				.map((layer) => `${layer.name} ${formatPlotTime(layer.seconds)}`)
 				.join(' · ');
-			tip += ` — per pen: ${breakdown} (pen changes not included)`;
+			tip += ` — per ${pictures.length > 1 ? 'picture and pen' : 'pen'}: ${breakdown} (pen changes not included)`;
 		}
 		return tip + ' — tune the profile under plotter settings';
 	});
@@ -1726,8 +2575,8 @@
 		openFile([handedOver]);
 	} else if (example) {
 		sampleOffered = true;
-		pic.inputImage = example.src;
-		pic.inputName = example.name;
+		pictures[0].inputImage = example.src;
+		pictures[0].inputName = example.name;
 		applyLook(example.settings);
 		selectedPreset = '';
 	}
@@ -1795,13 +2644,9 @@
 	const layerPartApplies = (part: LayerDicePart) => !layersDice.penSets || part === 'angles';
 
 	// Undo steps per section, see pushUndo: a roll or reset can be stepped
-	// back until the section is edited by hand.
-	let paramUndo: Record<ParamSection, UndoStep<Partial<Rstr2Params>>[]> = $state.raw({
-		image: [],
-		segmentation: [],
-		lines: []
-	});
-	let layerUndo: UndoStep<LayerConfig[]>[] = $state.raw([]);
+	// back until the section is edited by hand. Each picture keeps its own.
+	const paramUndo = $derived(pic.paramUndo);
+	const layerUndo = $derived(pic.layerUndo);
 
 	const canUndo: Record<DiceSection, boolean> = $derived({
 		image: undoTarget(paramUndo.image, sectionValues(params, 'image')) !== null,
@@ -1821,7 +2666,7 @@
 	const changeParamSection = (section: ParamSection, values: Partial<Rstr2Params>) => {
 		const before = sectionValues(params, section);
 		Object.assign(params, values);
-		paramUndo = {
+		pic.paramUndo = {
 			...paramUndo,
 			[section]: pushUndo(paramUndo[section], before, sectionValues(params, section))
 		};
@@ -1832,7 +2677,7 @@
 	const changeLayers = (next: LayerConfig[]) => {
 		const before = plainCopy(layers);
 		pic.layers = plainCopy(next);
-		layerUndo = pushUndo(layerUndo, before, plainCopy(next));
+		pic.layerUndo = pushUndo(layerUndo, before, plainCopy(next));
 		markSettingsEdited();
 	};
 
@@ -1854,12 +2699,12 @@
 			const target = undoTarget(layerUndo, layers);
 			if (!target) return;
 			pic.layers = plainCopy(target);
-			layerUndo = layerUndo.slice(0, -1);
+			pic.layerUndo = layerUndo.slice(0, -1);
 		} else {
 			const target = undoTarget(paramUndo[section], sectionValues(params, section));
 			if (!target) return;
 			Object.assign(params, target);
-			paramUndo = { ...paramUndo, [section]: paramUndo[section].slice(0, -1) };
+			pic.paramUndo = { ...paramUndo, [section]: paramUndo[section].slice(0, -1) };
 		}
 		markSettingsEdited();
 	};
@@ -2001,23 +2846,69 @@
 	// Fold the current source's name into export file names — video takes
 	// priority while one is loaded, otherwise the image.
 	const exportName = (suffix: string, ext: string): string =>
-		buildExportName(videoName || inputName, suffix, ext, stamp());
+		buildExportName(videoName || pictures[0].inputName, suffix, ext, stamp());
+
+	// what an order or inquiry says the plot was made from
+	const sourceNames = (): string =>
+		pictures
+			.map((picture) => picture.inputName)
+			.filter(Boolean)
+			.join(' + ');
+
+	/** one picture's enabled layers with their finished lines, in sheet px */
+	const exportLayersOf = (picture: Picture, pxPerMm: number): ExportLayer[] =>
+		picture.layers
+			.filter((layer) => layer.enabled)
+			.map((layer): ExportLayer => {
+				const hatched = picture.lines.find((entry) => entry.layerId === layer.id);
+				return {
+					layer,
+					penWidthPx: effectiveHatch(layer, picture.params).penWidthMm * pxPerMm,
+					segments: hatched?.segments ?? [],
+					polylines: picture.params.handDrawn ? (hatched?.polylines ?? []) : undefined
+				};
+			});
+
+	/** a picture's settings as they go into an export: with the size actually exported */
+	const exportSettingsOf = (picture: Picture): Rstr2Settings => ({
+		params: { ...picture.params, outputWidthMm: outputWidthEff },
+		layers: picture.layers
+	});
+
+	/**
+	 * Several pictures as one SVG: a plotter draws pen by pen, so their
+	 * layers are sorted into one group per pen (ink and width), in the order
+	 * the pens first appear. Each picture's settings go along as a comment.
+	 */
+	const buildDesignSvgText = (pxPerMm: number): string => {
+		const lines = pictures.flatMap((picture) =>
+			exportLayersOf(picture, pxPerMm).map(
+				({ layer, penWidthPx, segments, polylines }): PenLines => ({
+					name: layer.name,
+					color: layer.color,
+					penWidthMm: effectiveHatch(layer, picture.params).penWidthMm,
+					penWidthPx,
+					segments,
+					polylines
+				})
+			)
+		);
+		return buildDesignSvg(
+			groupByPen(lines),
+			imgWidth,
+			imgHeight,
+			outputWidthEff,
+			outputHeightEff,
+			designSettingsComments(pictures.map(exportSettingsOf))
+		);
+	};
 
 	/** assemble the current design as SVG text — shared by export and ordering */
 	const buildSvgText = (): string | null => {
 		if (!imgWidth) return null;
 		const pxPerMm = imgWidth / outputWidthEff;
-		const exportLayers = layers
-			.filter((layer) => layer.enabled)
-			.map((layer): ExportLayer => {
-				const hatched = pic.lines.find((entry) => entry.layerId === layer.id);
-				return {
-					layer,
-					penWidthPx: effectiveHatch(layer, params).penWidthMm * pxPerMm,
-					segments: hatched?.segments ?? [],
-					polylines: params.handDrawn ? (hatched?.polylines ?? []) : undefined
-				};
-			});
+		if (pictures.length > 1) return buildDesignSvgText(pxPerMm);
+		const exportLayers = exportLayersOf(pic, pxPerMm);
 		return buildSvgDocument(
 			exportLayers,
 			imgWidth,
@@ -2142,14 +3033,21 @@
 	const orderCheckNow = (): OrderCheck => {
 		const widthMm = outputWidthEff - 2 * marginMmEff;
 		const heightMm = outputHeightEff - 2 * marginMmEff;
-		return checkOrder({ ...params, outputWidthMm: widthMm }, layers, heightMm / widthMm);
+		// every pen of every picture, each with the width it really draws at
+		const pens = pictures.flatMap((picture) =>
+			picture.layers.map((layer) => ({
+				...layer,
+				penWidthMm: effectiveHatch(layer, picture.params).penWidthMm
+			}))
+		);
+		return checkOrder({ ...params, outputWidthMm: widthMm }, pens, heightMm / widthMm);
 	};
 
 	// live quote for the order-button subtext: the same math the order dialog
 	// runs, recomputed as the design changes. null (falling back to the
 	// starting price) while the render is busy or the design isn't orderable.
 	const orderLiveQuote = $derived.by(() => {
-		if (!hatchReady || status.busy || !imgWidth || !imgHeight) return null;
+		if (!allHatched || status.busy || !imgWidth || !imgHeight) return null;
 		return quoteOrder(orderCheckNow(), plotEstimate?.seconds ?? 0);
 	});
 
@@ -2175,7 +3073,7 @@
 	});
 
 	const orderPlot = () => {
-		if (!hatchReady || status.busy || !imgWidth || !imgHeight) return;
+		if (!allHatched || status.busy || !imgWidth || !imgHeight) return;
 		const check = orderCheckNow();
 		orderCheck = check;
 		orderQuote = quoteOrder(check, plotEstimate?.seconds ?? 0);
@@ -2219,7 +3117,7 @@
 			orderHiddenFields(check, quote, {
 				plotSeconds: plotEstimate?.seconds ?? 0,
 				lineCount: status.lines,
-				sourceName: videoName || inputName,
+				sourceName: videoName || sourceNames(),
 				presetName: selectedPreset,
 				designHash,
 				uploaded: orderUploaded
@@ -2252,7 +3150,7 @@
 			INQUIRY_FORM_ID,
 			inquiryHiddenFields(check, orderQuote, {
 				plotSeconds: plotEstimate?.seconds ?? 0,
-				sourceName: videoName || inputName,
+				sourceName: videoName || sourceNames(),
 				presetName: selectedPreset,
 				designHash,
 				uploaded: orderUploaded
@@ -2314,15 +3212,19 @@
 		const entries: ZipEntry[] = [];
 		// both formats in one archive get sorted into subfolders
 		const both = video.exportSvg && video.exportRaster;
-		// the grab canvas is the working frame (page-shaped while a format is
-		// active), not the raw video size — every frame goes through the crop
-		// view the preview shows, snapshot once so a mid-export gesture can't
-		// shear the sequence
+		// the grab canvas is the picture's frame: every video frame goes
+		// through the crop view the preview shows. That view, the sheet and
+		// the picture's place on it are snapshot once, so a mid-export gesture
+		// can't shear the sequence
 		const grabCanvas = document.createElement('canvas');
-		grabCanvas.width = imgWidth;
-		grabCanvas.height = imgHeight;
+		grabCanvas.width = srcWidth;
+		grabCanvas.height = srcHeight;
 		const grabCtx = grabCanvas.getContext('2d', { willReadFrequently: true });
 		const frameView = viewMatrix({ ...view }, grabCanvas.width, grabCanvas.height);
+		const sheetW = imgWidth;
+		const sheetH = imgHeight;
+		const framePerMm = framePxPerMm(pic);
+		const sheet = sheetFor(pic);
 		const exportWidthMm = outputWidthEff;
 		const exportHeightMm = resolvedFormat?.hMm;
 		const exportSettings: Rstr2Settings = JSON.parse(
@@ -2352,15 +3254,16 @@
 					grabCanvas.height,
 					params,
 					layers,
-					grabCanvas.width / outputWidthEff,
-					marginPx
+					framePerMm,
+					0,
+					sheet
 				);
 				const name = `frame-${String(frame).padStart(5, '0')}`;
 				if (video.exportSvg) {
 					const svg = buildSvgDocument(
 						exportLayers,
-						grabCanvas.width,
-						grabCanvas.height,
+						sheetW,
+						sheetH,
 						exportWidthMm,
 						exportSettings,
 						exportHeightMm
@@ -2370,7 +3273,7 @@
 					exporting.bytes += data.length;
 				}
 				if (video.exportRaster) {
-					const blob = await renderRasterBlob(exportLayers, grabCanvas.width, grabCanvas.height);
+					const blob = await renderRasterBlob(exportLayers, sheetW, sheetH);
 					if (blob) {
 						const data = new Uint8Array(await blob.arrayBuffer());
 						entries.push({ name: `${both ? `${rasterExt}/` : ''}${name}.${rasterExt}`, data });
@@ -2707,13 +3610,16 @@
 	});
 </script>
 
-<PicturePipeline
-	picture={pic}
-	frameW={imgWidth}
-	frameH={imgHeight}
-	pxPerMm={imgWidth && outputWidthEff ? imgWidth / outputWidthEff : 0}
-	maskInsetPx={marginPx}
-/>
+{#each pictures as picture (picture.id)}
+	<PicturePipeline
+		{picture}
+		pxPerMm={framePxPerMm(picture)}
+		sheet={sheetFor(picture)}
+		sheetW={imgWidth}
+		sheetH={imgHeight}
+		onsource={onPictureSource}
+	/>
+{/each}
 
 <svelte:head>
 	<title>RSTR studio — turn your images into unique art</title>
@@ -2840,6 +3746,15 @@
 	</button>
 {/snippet}
 
+<!-- with several pictures, the sections that belong to one of them say which -->
+{#snippet picChip()}
+	{#if pictures.length > 1}
+		<span class="pic-chip" title={`these settings belong to picture ${selectedIndex + 1}`}>
+			{selectedIndex + 1}
+		</span>
+	{/if}
+{/snippet}
+
 {#snippet sliderInputs(slider: SliderDef)}
 	<input
 		type="range"
@@ -2875,9 +3790,40 @@
 			LEFT PANE — image + adjust, segmentation, lines
 		-------------------------------------------------------------->
 		<aside class="pane left" oninput={noteSettingsEdit} onchange={noteSettingsEdit}>
+			<section class="panel-group picture-only">
+				<div class="group-head">
+					<div class="group-title">
+						pictures <span class="group-sub">· in this plot</span>
+					</div>
+				</div>
+				<PictureStrip
+					{pictures}
+					{selectedId}
+					locked={videoSrc !== '' || !srcWidth}
+					lockedTip={videoSrc
+						? 'a video has the plot to itself'
+						: 'once the first picture is there'}
+					onselect={selectPicture}
+					onadd={() => addInput?.click()}
+					onduplicate={duplicatePicture}
+					onremove={removePicture}
+					onmove={movePicture}
+				/>
+				<input
+					bind:this={addInput}
+					type="file"
+					accept="image/*"
+					multiple
+					style="display: none;"
+					onchange={(event) => {
+						addPictureFiles(event.currentTarget.files);
+						event.currentTarget.value = '';
+					}}
+				/>
+			</section>
 			<section class="panel-group">
 				<div class="group-head">
-					<div class="group-title">image</div>
+					<div class="group-title">image {@render picChip()}</div>
 					{@render sectionTools('image')}
 				</div>
 				<div class="image-picker">
@@ -3100,7 +4046,7 @@
 
 			<section class="panel-group">
 				<div class="group-head">
-					<div class="group-title">segmentation</div>
+					<div class="group-title">segmentation {@render picChip()}</div>
 					{@render sectionTools('segmentation')}
 				</div>
 				<div class="select-row" title={ALGORITHM_TIP}>
@@ -3119,7 +4065,7 @@
 
 			<section class="panel-group">
 				<div class="group-head">
-					<div class="group-title">lines</div>
+					<div class="group-title">lines {@render picChip()}</div>
 					{@render sectionTools('lines')}
 				</div>
 				{#each LINE_SLIDERS as slider (slider.id)}
@@ -3302,8 +4248,8 @@
 				class:hidden={!showAdjustPreview || !previewBase}
 				class:animating={viewAnimating}
 				style:transform={sheetTransform || null}
-				width={previewBase?.w ?? 0}
-				height={previewBase?.h ?? 0}
+				width={adjustSize.w}
+				height={adjustSize.h}
 			></canvas>
 			<canvas
 				bind:this={cropCanvas}
@@ -3315,6 +4261,37 @@
 				height={imgHeight}
 				title={stageTip}
 			></canvas>
+			{#if overlay}
+				<!-- the selected picture on its page: an outline, and while it is
+				     being placed the handles that size and turn it. Drawn only:
+				     the stage's own pointer handling finds the handles -->
+				<svg
+					class="place-overlay"
+					class:animating={viewAnimating}
+					style={`left: ${overlay.box.ox}px; top: ${overlay.box.oy}px; width: ${overlay.box.w}px; height: ${overlay.box.h}px; transform: ${sheetTransform || 'none'}`}
+					viewBox={`0 0 ${overlay.page.wMm} ${overlay.page.hMm}`}
+					aria-hidden="true"
+				>
+					{#each overlay.others as other (other.id)}
+						<polygon class="other" points={other.outline} />
+					{/each}
+					<polygon class="halo" points={overlay.outline} />
+					<polygon class="frame" points={overlay.outline} />
+					{#if placing}
+						<line
+							class="arm"
+							x1={overlay.top.x}
+							y1={overlay.top.y}
+							x2={overlay.rotate.x}
+							y2={overlay.rotate.y}
+						/>
+						{#each overlay.corners as corner, index (index)}
+							<circle class="handle" cx={corner.x} cy={corner.y} r={overlay.r} />
+						{/each}
+						<circle class="handle turn" cx={overlay.rotate.x} cy={overlay.rotate.y} r={overlay.r} />
+					{/if}
+				</svg>
+			{/if}
 			<!-- the zoomed lines at screen resolution, over the scaled bitmap -->
 			<canvas
 				bind:this={sharpCanvas}
@@ -3397,7 +4374,7 @@
 							class:active={stageMode === mode}
 							class:reframed={mode === 'reposition' && !viewIsDefault}
 							aria-pressed={stageMode === mode}
-							aria-label={MODE_TIPS[mode]}
+							aria-label={modeLabel(mode)}
 							aria-keyshortcuts="R"
 							onclick={() => setStageMode(mode)}
 							onpointerenter={(event) => {
@@ -3420,9 +4397,24 @@
 							</svg>
 						</button>
 					{/each}
+					{#if stageMode === 'reposition' && resolvedFormat}
+						<!-- on a page reposition places the picture; this hands the
+						     gestures to the crop inside it -->
+						<button
+							class:active={cropInside}
+							aria-pressed={cropInside}
+							aria-label="crop inside the picture"
+							title={CROP_INSIDE_TIP}
+							onclick={() => setCropInside(!cropInside)}
+						>
+							<svg viewBox="0 0 16 16" aria-hidden="true">
+								<path d="M4.5 1.5v10h10M1.5 4.5h10v10" />
+							</svg>
+						</button>
+					{/if}
 					{#if modeTip}
 						<span class="stage-tip" aria-hidden="true">
-							{MODE_TIPS[modeTip]}
+							{modeLabel(modeTip)}
 							<kbd>R</kbd>
 						</span>
 					{/if}
@@ -3436,7 +4428,15 @@
 				>
 					⛶ fit <span class="view-badge">{inspectBadge}</span>
 				</button>
-			{:else if stageMode === 'reposition' && !viewIsDefault}
+			{:else if placing && !placementIsDefault}
+				<button
+					class="view-reset"
+					onclick={resetView}
+					title="this picture is {placementBadge} on the page: click to fit it to the page again, whole and centered"
+				>
+					⛶ fit page <span class="view-badge">{placementBadge}</span>
+				</button>
+			{:else if stageMode === 'reposition' && !placing && !viewIsDefault}
 				<button
 					class="view-reset"
 					onclick={resetView}
@@ -3465,7 +4465,7 @@
 		-------------------------------------------------------------->
 		<aside class="pane right" oninput={noteSettingsEdit} onchange={noteSettingsEdit}>
 			<section class="panel-group">
-				<div class="group-title">presets</div>
+				<div class="group-title">presets {@render picChip()}</div>
 				<div class="preset-row">
 					<select
 						bind:value={selectedPreset}
@@ -3527,7 +4527,11 @@
 
 			<section class="panel-group">
 				<div class="group-head">
-					<div class="group-title">layers <span class="group-sub">· one per pen</span></div>
+					<div class="group-title">
+						layers
+						{@render picChip()}
+						<span class="group-sub">· one per pen</span>
+					</div>
 					{@render sectionTools('layers')}
 				</div>
 				{#if layersDiceOpen}
@@ -3785,7 +4789,9 @@
 				</label>
 				<div
 					class="fit-title"
-					title="compose onto a fixed page instead: the render takes the page's shape, the input crops into it, and the margin below is masked — click the active size again (or pick nothing in the list) to turn it off"
+					title={pageRequired
+						? 'the page these pictures are placed on. Several pictures need one, so it can change but not go'
+						: 'compose onto a fixed page instead: the render takes the shape of the page, the picture is placed on it (reposition moves, sizes and turns it), and the margin below is masked — click the active size again (or pick nothing in the list) to turn it off'}
 				>
 					output format
 				</div>
@@ -3797,8 +4803,12 @@
 							onclick={() => toggleQuickFormat(format.id)}
 							disabled={!srcWidth}
 							title={outputFormatId === format.id
-								? `stop composing on ${format.id} — back to the free output width`
-								: `compose on ${format.label}, turned to match the input`}
+								? pageRequired
+									? `several pictures need a page: pick another size to change it`
+									: `stop composing on ${format.id} — back to the free output width`
+								: pageRequired
+									? `move the plot to ${format.label}: every picture keeps its place`
+									: `compose on ${format.label}, turned to match the input`}
 						>
 							{format.id}
 						</button>
@@ -3890,7 +4900,7 @@
 					<button
 						class="primary-btn"
 						onclick={downloadSvg}
-						disabled={!hatchReady || status.busy}
+						disabled={!allHatched || status.busy}
 						title="download a plottable SVG — one layer group per pen"
 					>
 						↓ SVG
@@ -3898,7 +4908,7 @@
 					<button
 						class="primary-btn"
 						onclick={downloadPng}
-						disabled={!hatchReady || status.busy}
+						disabled={!allHatched || status.busy}
 						title="download the current render as a PNG"
 					>
 						↓ PNG
@@ -3992,7 +5002,7 @@
 							<button
 								class="primary-btn"
 								onclick={exportSequence}
-								disabled={!hatchReady ||
+								disabled={!allHatched ||
 									status.busy ||
 									videoRange.count === 0 ||
 									(!video.exportSvg && !video.exportRaster)}
@@ -4091,7 +5101,7 @@
 					<button
 						class="order-btn"
 						onclick={orderPlot}
-						disabled={!hatchReady || status.busy || exporting.running}
+						disabled={!allHatched || status.busy || exporting.running}
 						title="have this exact design plotted with real pens and shipped to you — I check every file before any ink hits paper"
 					>
 						⚡ order this plot
@@ -4820,9 +5830,77 @@
 		border-radius: 8px 0 0 8px;
 	}
 
-	.stage-modes button:last-of-type {
+	.stage-modes button:not(:first-of-type) {
 		border-left: none;
+	}
+
+	.stage-modes button:last-of-type {
 		border-radius: 0 8px 8px 0;
+	}
+
+	/* the selected picture on its page: outline and handles, drawn over the
+	   render surface on show and under the chips */
+	.place-overlay {
+		position: absolute;
+		z-index: 1;
+		overflow: visible;
+		pointer-events: none;
+		transform-origin: 0 0;
+	}
+
+	.place-overlay.animating {
+		transition: transform 0.18s ease-out;
+	}
+
+	.place-overlay polygon,
+	.place-overlay line,
+	.place-overlay circle {
+		fill: none;
+		vector-effect: non-scaling-stroke;
+	}
+
+	.place-overlay .halo {
+		stroke: rgba(255, 255, 255, 0.85);
+		stroke-width: 3.5px;
+	}
+
+	.place-overlay .frame,
+	.place-overlay .arm {
+		stroke: var(--muted);
+		stroke-width: 1.5px;
+	}
+
+	.place-overlay .other {
+		stroke: var(--muted);
+		stroke-width: 1px;
+		stroke-dasharray: 3 3;
+		opacity: 0.7;
+	}
+
+	.place-overlay .handle {
+		fill: #fff;
+		stroke: var(--ink);
+		stroke-width: 1.5px;
+	}
+
+	.place-overlay .handle.turn {
+		fill: var(--ink);
+	}
+
+	.pic-chip {
+		display: inline-block;
+		min-width: 1.05rem;
+		padding: 0 0.25rem;
+		margin-left: 0.15rem;
+		border-radius: 999px;
+		background: var(--ink);
+		color: #fff;
+		font-family: 'mono-bold', monospace;
+		font-size: 0.6rem;
+		line-height: 1.05rem;
+		letter-spacing: 0;
+		text-align: center;
+		vertical-align: 0.08em;
 	}
 
 	.stage-modes button:hover {

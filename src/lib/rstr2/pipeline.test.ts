@@ -2,12 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { computeCellGrid } from './grid';
 import { defaultCmyLayers, type LayerConfig } from './layers';
 import { defaultParams } from './params';
+import { placementMatrix, type Placement } from './placement';
 import {
 	adjustGrid,
 	angleForRegion,
 	effectiveHatch,
 	hatchLayer,
 	marginClip,
+	placeLayer,
 	renderFrame,
 	segmentLayer,
 	toExportLayer,
@@ -161,6 +163,104 @@ describe('renderFrame', () => {
 		const frame = renderFrame(testPixels(W, H), W, H, params, defaultCmyLayers(), PX_PER_MM, 6);
 		expect(frame.length).toBe(3);
 		for (const entry of frame) expect(entry.polylines?.length).toBe(entry.segments.length);
+	});
+});
+
+describe('placeLayer', () => {
+	const params = defaultParams();
+	const layer = defaultCmyLayers()[0];
+	const grid = adjustGrid(computeCellGrid(testPixels(W, H), W, H, params.resolution), params);
+	const { result } = segmentLayer(grid, layer, params);
+	const raw = hatchLayer(layer, result, params, PX_PER_MM, null, null);
+	// a 200 × 150 mm page at 4 px per mm
+	const SHEET_PX_PER_MM = 4;
+	const place = (placement: Placement, clip: { x0: number; y0: number; x1: number; y1: number }) =>
+		placeLayer(
+			raw,
+			{
+				matrix: placementMatrix(placement, W, H, SHEET_PX_PER_MM),
+				clip,
+				pxPerMm: SHEET_PX_PER_MM
+			},
+			null
+		);
+	const whole = { x0: 0, y0: 0, x1: 800, y1: 600 };
+
+	it('puts every line where the placement says, pen width included', () => {
+		// 100 mm wide in the middle of the page: frame px × 400 / 120, shifted
+		const placed = place({ cxMm: 100, cyMm: 75, widthMm: 100, rotation: 0 }, whole);
+		const scale = 400 / W;
+		expect(placed.lineCount).toBe(raw.lineCount);
+		expect(placed.penWidthPx).toBeCloseTo(raw.penWidthPx * scale, 9);
+		const from = raw.segments.find((list) => list.length > 0)!;
+		const to = placed.segments[raw.segments.indexOf(from)];
+		expect(to[0]).toBeCloseTo(200 + from[0] * scale, 6);
+		expect(to[1]).toBeCloseTo(150 + from[1] * scale, 6);
+	});
+
+	it('keeps line lengths when the picture is turned', () => {
+		const length = (lists: ArrayLike<number>[]) => {
+			let sum = 0;
+			for (const list of lists) {
+				for (let k = 0; k < list.length; k += 4) {
+					sum += Math.hypot(list[k + 2] - list[k], list[k + 3] - list[k + 1]);
+				}
+			}
+			return sum;
+		};
+		const straight = place({ cxMm: 100, cyMm: 75, widthMm: 60, rotation: 0 }, whole);
+		const turned = place({ cxMm: 100, cyMm: 75, widthMm: 60, rotation: 0.6 }, whole);
+		expect(length(turned.segments)).toBeCloseTo(length(straight.segments), 3);
+		expect(turned.penWidthPx).toBeCloseTo(straight.penWidthPx, 9);
+	});
+
+	it('cuts off what leaves the drawable area', () => {
+		const clip = { x0: 40, y0: 40, x1: 400, y1: 560 };
+		// centered on the clip's right edge: about half of it is lost
+		const placed = place({ cxMm: 100, cyMm: 75, widthMm: 100, rotation: 0 }, clip);
+		expect(placed.lineCount).toBeGreaterThan(0);
+		expect(placed.lineCount).toBeLessThan(raw.lineCount);
+		for (const list of placed.segments) {
+			for (let k = 0; k < list.length; k += 2) {
+				expect(list[k]).toBeGreaterThanOrEqual(clip.x0 - 1e-6);
+				expect(list[k]).toBeLessThanOrEqual(clip.x1 + 1e-6);
+			}
+		}
+	});
+
+	it('wobbles at the scale of the sheet', () => {
+		const handDrawn = { ...params, handDrawn: true };
+		const placed = placeLayer(
+			raw,
+			{
+				matrix: placementMatrix({ cxMm: 100, cyMm: 75, widthMm: 100, rotation: 0 }, W, H, 4),
+				clip: whole,
+				pxPerMm: SHEET_PX_PER_MM
+			},
+			wobbleOptions(handDrawn, SHEET_PX_PER_MM)
+		);
+		expect(placed.polylines?.length).toBe(placed.segments.length);
+	});
+});
+
+describe('renderFrame on a sheet', () => {
+	it('hatches in the frame, then places the lines on the sheet', () => {
+		const params = defaultParams();
+		const layers = defaultCmyLayers();
+		const px = testPixels(W, H);
+		const sheet = {
+			matrix: placementMatrix({ cxMm: 60, cyMm: 50, widthMm: 80, rotation: 0.3 }, W, H, 4),
+			clip: { x0: 20, y0: 20, x1: 780, y1: 580 },
+			pxPerMm: 4
+		};
+		const inFrame = renderFrame(px, W, H, params, layers, W / 80, 0);
+		const onSheet = renderFrame(px, W, H, params, layers, W / 80, 0, sheet);
+		expect(onSheet.length).toBe(inFrame.length);
+		const count = (frame: typeof inFrame) =>
+			frame.reduce((sum, entry) => sum + entry.segments.reduce((n, l) => n + l.length / 4, 0), 0);
+		// the picture sits inside the clip whole: no line is lost or added
+		expect(count(onSheet)).toBe(count(inFrame));
+		expect(onSheet[0].penWidthPx).toBeCloseTo(inFrame[0].penWidthPx * (320 / W), 9);
 	});
 });
 
