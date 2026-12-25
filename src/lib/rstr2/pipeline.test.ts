@@ -163,3 +163,34 @@ describe('renderFrame', () => {
 		for (const entry of frame) expect(entry.polylines?.length).toBe(entry.segments.length);
 	});
 });
+
+describe('coverage', () => {
+	it('draws nothing where the frame holds no picture, on any channel', () => {
+		const px = testPixels(W, H);
+		// the right half of the frame is see-through
+		for (let y = 0; y < H; y++) {
+			for (let x = W / 2; x < W; x++) px[(y * W + x) * 4 + 3] = 0;
+		}
+		const params = { ...defaultParams(), hatchThresholdLow: 0, hatchThresholdHigh: 1 };
+		const layers = defaultCmyLayers();
+		// light reads as ink on this one: bare paper used to come out solid
+		layers[0].channel = 'luma';
+		const frame = renderFrame(px, W, H, params, layers, PX_PER_MM, 0);
+		let lines = 0;
+		for (const entry of frame) {
+			for (const list of entry.segments) {
+				lines += list.length / 4;
+				for (let k = 0; k < list.length; k += 2) {
+					expect(list[k]).toBeLessThanOrEqual(W / 2 + 1e-9);
+				}
+			}
+		}
+		expect(lines).toBeGreaterThan(0);
+	});
+
+	it('leaves an opaque frame exactly as it was', () => {
+		const params = defaultParams();
+		const grid = computeCellGrid(testPixels(W, H), W, H, params.resolution);
+		expect(grid.coverage).toBeUndefined();
+	});
+});

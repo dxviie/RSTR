@@ -722,9 +722,10 @@
 
 	/**
 	 * (Re)read the working pixels: the source drawn into its frame through
-	 * the current view, white-backed so off-frame area reads as bare paper.
-	 * The single entry point an image load, a video frame grab and every
-	 * crop gesture funnel through.
+	 * the current view. Where the source does not reach, the frame stays
+	 * transparent and the pipeline leaves the paper bare. The single entry
+	 * point an image load, a video frame grab and every crop gesture funnel
+	 * through.
 	 */
 	const extractSourcePixels = () => {
 		const src = pic.sourceEl;
@@ -1393,10 +1394,14 @@
 		if (!ctx) return;
 		const imageData = ctx.createImageData(base.w, base.h);
 		const data = imageData.data;
+		const alpha = base.alpha;
 		for (let i = 0, p = 0; i < base.w * base.h; i++, p += 4) {
-			data[p] = r[i] * 255;
-			data[p + 1] = g[i] * 255;
-			data[p + 2] = b[i] * 255;
+			// where the frame holds no picture the paper stays as it is:
+			// the adjustments have nothing to change there
+			const bare = alpha !== null && alpha[i] < 0.5;
+			data[p] = bare ? 255 : r[i] * 255;
+			data[p + 1] = bare ? 255 : g[i] * 255;
+			data[p + 2] = bare ? 255 : b[i] * 255;
 			data[p + 3] = 255;
 		}
 		ctx.putImageData(imageData, 0, 0);
