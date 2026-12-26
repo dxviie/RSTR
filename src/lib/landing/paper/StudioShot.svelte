@@ -19,7 +19,7 @@
 		name: string;
 		line: string;
 		side: 'left' | 'right';
-		/** the outline: x, y, width, height in % of the 1440 × 900 screenshot */
+		/** the outline: x, y, width, height in % of the screenshot */
 		box: [number, number, number, number];
 		/** where the leader meets the outline, in % of the screenshot height */
 		ly: number;
@@ -34,7 +34,9 @@
 
 	// Measured from the DOM of the studio in the screenshot's exact state (the
 	// panel groups, the render canvas, the stats box), padded 6px so the lines
-	// clear the controls. Export and stats sit only 7px apart, so they share an
+	// clear the controls. The studio is shot in a 1600 × 1000 window at 0.9
+	// device pixels per pixel, which keeps the picture at 1440 × 900 with room
+	// for the left pane. Export and stats sit only 7px apart, so they share an
 	// edge. The render's leader runs through the empty strip under the lines.
 	// A pane's number hangs off the outline's bottom corner, in the strip
 	// between the pane and the render: inside, it would cover the dice in the
@@ -42,11 +44,11 @@
 	const PARTS: Part[] = [
 		{
 			n: 1,
-			name: 'image',
-			line: 'tune the photo before tracing',
+			name: 'layers & adjust',
+			line: 'your pictures, tuned before tracing',
 			side: 'left',
-			box: [0.42, 5.27, 17.99, 27.4],
-			ly: 18.8,
+			box: [0.38, 4.74, 16.19, 38.45],
+			ly: 22,
 			hang: 'right'
 		},
 		{
@@ -54,8 +56,8 @@
 			name: 'segmentation',
 			line: "how it's carved into regions",
 			side: 'left',
-			box: [0.42, 34.11, 17.99, 20.98],
-			ly: 43.5,
+			box: [0.38, 44.49, 16.19, 18.88],
+			ly: 52,
 			hang: 'right'
 		},
 		{
@@ -63,8 +65,8 @@
 			name: 'lines',
 			line: 'pen width, spacing and ink',
 			side: 'left',
-			box: [0.42, 56.54, 17.99, 28.39],
-			ly: 67,
+			box: [0.38, 64.67, 16.19, 25.55],
+			ly: 75,
 			hang: 'right'
 		},
 		{
@@ -73,25 +75,25 @@
 			line: 'drag, zoom and rotate to frame it',
 			// framing on the render is documented with the image controls
 			side: 'left',
-			box: [23.73, 5.27, 52.54, 94.07],
-			ly: 90
+			box: [23.57, 4.74, 52.87, 94.66],
+			ly: 94.5
 		},
 		{
 			n: 5,
 			name: 'presets',
 			line: 'pick a look or save your own',
 			side: 'right',
-			box: [81.6, 5.27, 17.99, 13.65],
-			ly: 11,
+			box: [83.44, 4.74, 16.19, 12.29],
+			ly: 9,
 			hang: 'left'
 		},
 		{
 			n: 6,
-			name: 'layers',
-			line: 'one pen each, own color and angles',
+			name: 'pens',
+			line: 'each with its own color and angles',
 			side: 'right',
-			box: [81.6, 20.36, 17.99, 15.95],
-			ly: 28.5,
+			box: [83.44, 18.33, 16.19, 14.36],
+			ly: 26,
 			hang: 'left'
 		},
 		{
@@ -99,8 +101,8 @@
 			name: 'export',
 			line: 'SVG or PNG, any page size',
 			side: 'right',
-			box: [81.6, 37.76, 17.99, 21.42],
-			ly: 47,
+			box: [83.44, 33.98, 16.19, 19.28],
+			ly: 43,
 			hang: 'left'
 		},
 		{
@@ -108,8 +110,8 @@
 			name: 'stats',
 			line: 'lines, regions and plot time',
 			side: 'right',
-			box: [81.6, 59.18, 17.99, 12.89],
-			ly: 65.5,
+			box: [83.44, 53.26, 16.19, 11.6],
+			ly: 60,
 			joined: true,
 			hang: 'left'
 		}
