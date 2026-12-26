@@ -19,10 +19,16 @@
 	import { computeCellGrid, type CellGrid } from '$lib/rstr2/grid';
 	import {
 		adjustGrid,
+		edgeLayer,
+		finishLayer,
+		frameShape,
 		hatchLayer,
 		placeLayer,
 		segmentLayer,
+		wobbleLayer,
 		wobbleOptions,
+		type Cover,
+		type FrameShape,
 		type HatchedLayer,
 		type LayerResult,
 		type SheetPlacement
@@ -38,11 +44,13 @@
 		/** the sheet's size in px (with no page: the frame's) */
 		sheetW: number;
 		sheetH: number;
+		/** what the pictures above this one hide of it, in sheet px */
+		covers: Cover[];
 		/** the picture's image finished loading */
 		onsource: (picture: Picture, image: HTMLImageElement) => void;
 	}
 
-	const { picture, pxPerMm, sheet, sheetW, sheetH, onsource }: Props = $props();
+	const { picture, pxPerMm, sheet, sheetW, sheetH, covers, onsource }: Props = $props();
 
 	const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 
@@ -58,6 +66,20 @@
 			onsource(picture, img);
 		};
 		img.src = src;
+	});
+
+	// pixels -> the picture's own shape, when its frame has see-through parts.
+	// Runs before the grid below, so the shape is in place long before the
+	// regions of the same pixels arrive.
+	$effect(() => {
+		const px = picture.pixels;
+		const w = picture.pixelsW;
+		const h = picture.pixelsH;
+		if (!px || !w || !h) return;
+		untrack(() => {
+			picture.shape = frameShape(px, w, h);
+			picture.shapeVersion++;
+		});
 	});
 
 	// pixels + resolution -> cell grid (single pass over the pixel buffer)
@@ -184,12 +206,15 @@
 		const results = picture.layerResults;
 		const w = untrack(() => picture.pixelsW);
 		const h = untrack(() => picture.pixelsH);
+		// the shape belongs to the pixels these regions were made from: new
+		// pixels always bring new regions, so it needs no dependency of its own
+		const shape = untrack(() => picture.shape);
 		if (results.length === 0 || !w || !scale) {
 			// no pass is coming: the lines on the picture are all there is
 			picture.stale = false;
 			return;
 		}
-		recomputeHatching(results, scale, onPage, w, h);
+		recomputeHatching(results, scale, onPage, w, h, shape);
 	});
 
 	const recomputeHatching = async (
@@ -197,7 +222,8 @@
 		scale: number,
 		onPage: boolean,
 		w: number,
-		h: number
+		h: number,
+		shape: FrameShape | null
 	) => {
 		const generation = ++hatchGeneration;
 		const t0 = performance.now();
@@ -219,7 +245,10 @@
 			if (!layer.enabled) continue;
 			const result = results.find((res) => res.layerId === layer.id);
 			if (!result) continue;
-			const hatched = hatchLayer(layer, result, picture.params, scale, null, wobble);
+			// a frame the picture does not fill: its lines are trimmed to the
+			// picture first and made hand-drawn after
+			let hatched = hatchLayer(layer, result, picture.params, scale, null, shape ? null : wobble);
+			if (shape) hatched = wobbleLayer(edgeLayer(hatched, shape), wobble);
 			totalLines += hatched.lineCount;
 			done.push(hatched);
 			// one array for both, never read back: until the first await this
@@ -247,13 +276,17 @@
 	};
 
 	// lines in the picture's frame + its place on the page -> lines on the
-	// sheet. Runs for every layer a hatch pass hands over and again whenever
-	// the picture is moved; what was placed before under the same placement
-	// is kept.
+	// sheet, minus what the pictures above hide, hand-drawn last. Runs for
+	// every layer a hatch pass hands over, again when the picture is moved
+	// and again when a picture above it changes. Each of the two steps keeps
+	// what it made before under the same conditions.
 	let placedKey = '';
-	// a plain cache, never read by markup or effects
+	// plain caches, never read by markup or effects
 	// eslint-disable-next-line svelte/prefer-svelte-reactivity
 	let placedByRaw = new Map<HatchedLayer, HatchedLayer>();
+	let finishedKey = '';
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity
+	let finishedByPlaced = new Map<HatchedLayer, HatchedLayer>();
 	$effect(() => {
 		const place = sheet;
 		const raw = picture.frameLines;
@@ -266,24 +299,36 @@
 		const scale = pxPerMm;
 		const w = sheetW;
 		const h = sheetH;
+		const above = covers;
 		if (!place) return;
 		untrack(() => {
 			// lines hatched for another size are on their way out: the hatch
 			// effect above is already making new ones
 			if (picture.frameLinesPxPerMm !== scale) return;
 			const t0 = performance.now();
-			const wobble = wobbleOptions(params, place.pxPerMm);
-			const key = JSON.stringify([place.matrix, place.clip, place.pxPerMm, wobbleKey]);
-			const kept = key === placedKey ? placedByRaw : null;
+			const key = JSON.stringify([place.matrix, place.clip]);
+			const keptPlaced = key === placedKey ? placedByRaw : null;
 			placedKey = key;
 			placedByRaw = new Map();
-			let totalLines = 0;
-			const lines = raw.map((layer) => {
-				const hit = kept?.get(layer) ?? placeLayer(layer, place, wobble);
+			const placed = raw.map((layer) => {
+				const hit = keptPlaced?.get(layer) ?? placeLayer(layer, place, null);
 				placedByRaw.set(layer, hit);
+				return hit;
+			});
+
+			const wobble = wobbleOptions(params, place.pxPerMm);
+			const lastKey = JSON.stringify([above.map((cover) => cover.key), place.pxPerMm, wobbleKey]);
+			const keptFinished = lastKey === finishedKey ? finishedByPlaced : null;
+			finishedKey = lastKey;
+			finishedByPlaced = new Map();
+			let totalLines = 0;
+			const lines = placed.map((layer) => {
+				const hit = keptFinished?.get(layer) ?? finishLayer(layer, above, wobble);
+				finishedByPlaced.set(layer, hit);
 				totalLines += hit.lineCount;
 				return hit;
 			});
+			picture.placed = placed;
 			picture.lines = lines;
 			if (!complete) return;
 			picture.hatchReady = true;
