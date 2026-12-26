@@ -1,8 +1,9 @@
 // The engine's stages as plain functions: cell grid -> color adjust ->
-// per-layer segmentation -> hatch lines. The studio's live render walks them
-// one stage and one layer at a time so the UI can breathe in between; the
-// frame-sequence export runs them back to back (renderFrame). Both get the
-// same lines from the same code.
+// per-layer segmentation -> hatch lines -> the picture's own edge -> its
+// place on a page -> what the pictures above it hide. The studio's live
+// render walks them one stage and one layer at a time so the UI can breathe
+// in between; the frame-sequence export runs them back to back
+// (renderFrame). Both get the same lines from the same code.
 //
 // Nothing in here touches the DOM or reactive state.
 
@@ -11,11 +12,22 @@ import { handDrawnPolylines, type HandDrawnOptions, type HatchPolyline } from '.
 import { clipSegmentsToRect, hatchPolygon, spacingForInk, type HatchSegments } from './hatchTools';
 import { adjustColors, isNeutralAdjustment, type ImageAdjustments } from './imageAdjust';
 import { extractChannel, type LayerConfig } from './layers';
+import {
+	alphaAt,
+	clipSegmentsToQuad,
+	keepSegmentsInside,
+	knockOutSegments,
+	quadBounds,
+	throughAffine,
+	type Bounds,
+	type PointTest
+} from './lineClip';
 import type { Rstr2Params } from './params';
-import { transformSegments, type Affine } from './placement';
+import { applyAffine, invertAffine, transformSegments, type Affine } from './placement';
 import { buildRegionGeometries } from './regionTools';
 import { segmentGrid, type SegmentationOptions } from './segmentation';
 import type { ExportLayer } from './svgExport';
+import type { Point } from './viewTransform';
 
 /** one tonal region of a layer, ready to hatch */
 export interface RenderRegion {
@@ -207,6 +219,126 @@ export const hatchLayer = (
 	};
 };
 
+/** hand-drawn variants for a layer of straight lines; none without a wobble */
+export const wobbleLayer = (
+	layer: HatchedLayer,
+	wobble: HandDrawnOptions | null
+): HatchedLayer => ({
+	...layer,
+	polylines: wobble ? layer.segments.map((lines) => handDrawnPolylines(lines, wobble)) : null
+});
+
+/**
+ * Where a frame holds picture: its alpha, one byte per pixel. Only frames
+ * with see-through parts have one (a transparent image, a crop that leaves
+ * paper bare, a cut-out).
+ */
+export interface FrameShape {
+	alpha: Uint8Array;
+	w: number;
+	h: number;
+}
+
+/** alpha from here up counts as picture, the same mark the cell grid uses */
+export const SHAPE_ALPHA = 128;
+
+/** the shape of a frame with see-through parts; null for one that is covered everywhere */
+export const frameShape = (px: Uint8ClampedArray, w: number, h: number): FrameShape | null => {
+	const n = w * h;
+	let open = false;
+	for (let p = 3; p < n * 4; p += 4) {
+		if (px[p] < SHAPE_ALPHA) {
+			open = true;
+			break;
+		}
+	}
+	if (!open) return null;
+	const alpha = new Uint8Array(n);
+	for (let i = 0, p = 3; i < n; i++, p += 4) alpha[i] = px[p];
+	return { alpha, w, h };
+};
+
+/** true inside a shape, in the frame's own px */
+export const shapeTest = (shape: FrameShape): PointTest =>
+	alphaAt(shape.alpha, shape.w, shape.h, SHAPE_ALPHA);
+
+/**
+ * The picture's own edge: keep only the parts of a layer's straight lines
+ * that lie on the picture. The regions come from whole cells, so their
+ * lines reach past a see-through edge by up to a cell; this trims them back
+ * to the pixels.
+ */
+export const edgeLayer = (raw: HatchedLayer, shape: FrameShape): HatchedLayer => {
+	const inside = shapeTest(shape);
+	let lineCount = 0;
+	const segments = raw.segments.map((lines): HatchSegments => {
+		if (lines.length === 0) return lines;
+		const kept = keepSegmentsInside(lines, inside);
+		lineCount += kept.length / 4;
+		return kept;
+	});
+	return { ...raw, segments, polylines: null, lineCount };
+};
+
+/** what a picture hides of the pictures under it, in sheet px */
+export interface Cover {
+	/** the picture's frame on the sheet, corner by corner */
+	quad: Point[];
+	bounds: Bounds;
+	/** true where the picture is, for one with a shape; null hides the whole quad */
+	inside: PointTest | null;
+	/** changes whenever the cover does */
+	key: string;
+}
+
+/** the cover of a picture placed by `matrix` (frame px -> sheet px) */
+export const coverOf = (
+	matrix: Affine,
+	frameW: number,
+	frameH: number,
+	shape: FrameShape | null,
+	key: string
+): Cover => {
+	const quad = [
+		applyAffine(matrix, 0, 0),
+		applyAffine(matrix, frameW, 0),
+		applyAffine(matrix, frameW, frameH),
+		applyAffine(matrix, 0, frameH)
+	];
+	return {
+		quad,
+		bounds: quadBounds(quad),
+		inside: shape ? throughAffine(shapeTest(shape), invertAffine(matrix)) : null,
+		key
+	};
+};
+
+/**
+ * The last step for a layer on a sheet: take out what the pictures above
+ * hide, then make the lines hand-drawn. A plain picture hides its whole
+ * frame, cut exactly; one with a shape hides where it is.
+ */
+export const finishLayer = (
+	placed: HatchedLayer,
+	covers: Cover[],
+	wobble: HandDrawnOptions | null
+): HatchedLayer => {
+	if (covers.length === 0) return wobbleLayer(placed, wobble);
+	let lineCount = 0;
+	const segments = placed.segments.map((lines): HatchSegments => {
+		let left = lines;
+		for (const cover of covers) {
+			if (left.length === 0) break;
+			left = cover.inside
+				? knockOutSegments(left, cover.inside, cover.bounds)
+				: clipSegmentsToQuad(left, cover.quad, false);
+		}
+		lineCount += left.length / 4;
+		return left;
+	});
+	return wobbleLayer({ ...placed, segments, lineCount }, wobble);
+};
+
 /**
  * Where a picture that was hatched in its own frame goes on the sheet. A
  * page holds each picture at a size, a spot and an angle of its own: the
@@ -285,13 +417,20 @@ export const renderFrame = (
 	const grid = adjustGrid(computeCellGrid(px, w, h, params.resolution), params);
 	const clip = marginClip(maskInsetPx, w, h);
 	const wobble = wobbleOptions(params, sheet ? sheet.pxPerMm : pxPerMm);
+	// a frame the picture does not fill gets its lines trimmed to the picture
+	const shape = grid.coverage ? frameShape(px, w, h) : null;
 	return layers
 		.filter((layer) => layer.enabled)
 		.map((layer) => {
 			const { result } = segmentLayer(grid, layer, params);
-			const hatched = sheet
-				? placeLayer(hatchLayer(layer, result, params, pxPerMm, null, null), sheet, wobble)
-				: hatchLayer(layer, result, params, pxPerMm, clip, wobble);
-			return toExportLayer(layer, hatched);
+			if (!sheet && !shape) {
+				return toExportLayer(layer, hatchLayer(layer, result, params, pxPerMm, clip, wobble));
+			}
+			let raw = hatchLayer(layer, result, params, pxPerMm, sheet ? null : clip, null);
+			if (shape) raw = edgeLayer(raw, shape);
+			return toExportLayer(
+				layer,
+				sheet ? placeLayer(raw, sheet, wobble) : wobbleLayer(raw, wobble)
+			);
 		});
 };
