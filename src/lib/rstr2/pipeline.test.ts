@@ -6,7 +6,11 @@ import { placementMatrix, type Placement } from './placement';
 import {
 	adjustGrid,
 	angleForRegion,
+	coverOf,
+	edgeLayer,
 	effectiveHatch,
+	finishLayer,
+	frameShape,
 	hatchLayer,
 	marginClip,
 	placeLayer,
@@ -240,6 +244,140 @@ describe('placeLayer', () => {
 			wobbleOptions(handDrawn, SHEET_PX_PER_MM)
 		);
 		expect(placed.polylines?.length).toBe(placed.segments.length);
+	});
+});
+
+/** total length of a layer's straight lines */
+const lineLength = (lists: ArrayLike<number>[]) => {
+	let sum = 0;
+	for (const list of lists) {
+		for (let k = 0; k < list.length; k += 4) {
+			sum += Math.hypot(list[k + 2] - list[k], list[k + 3] - list[k + 1]);
+		}
+	}
+	return sum;
+};
+
+describe("the picture's own edge", () => {
+	// a disc of picture in the middle of a see-through frame
+	const R = 30;
+	const discPixels = () => {
+		const px = testPixels(W, H);
+		for (let y = 0; y < H; y++) {
+			for (let x = 0; x < W; x++) {
+				if (Math.hypot(x + 0.5 - W / 2, y + 0.5 - H / 2) > R) px[(y * W + x) * 4 + 3] = 0;
+			}
+		}
+		return px;
+	};
+
+	it('has no shape for a frame that is covered everywhere', () => {
+		expect(frameShape(testPixels(W, H), W, H)).toBeNull();
+	});
+
+	it('reads the shape of a frame with see-through parts', () => {
+		const shape = frameShape(discPixels(), W, H)!;
+		expect(shape.w).toBe(W);
+		expect(shape.alpha[0]).toBe(0);
+		expect(shape.alpha[(H / 2) * W + W / 2]).toBe(255);
+	});
+
+	it('trims the lines to the pixels, not to the cells', () => {
+		const px = discPixels();
+		const params = { ...defaultParams(), hatchThresholdLow: 0, hatchThresholdHigh: 1 };
+		const layer = { ...defaultCmyLayers()[0], channel: 'luma' as const };
+		// 12 px cells: the regions overshoot the disc by up to a cell
+		const grid = adjustGrid(computeCellGrid(px, W, H, 10), params);
+		const { result } = segmentLayer(grid, layer, params);
+		const raw = hatchLayer(layer, result, params, PX_PER_MM, null, null);
+		const edged = edgeLayer(raw, frameShape(px, W, H)!);
+		const farthest = (lists: ArrayLike<number>[]) => {
+			let far = 0;
+			for (const list of lists) {
+				for (let k = 0; k < list.length; k += 2) {
+					far = Math.max(far, Math.hypot(list[k] - W / 2, list[k + 1] - H / 2));
+				}
+			}
+			return far;
+		};
+		expect(farthest(raw.segments)).toBeGreaterThan(R + 3);
+		expect(farthest(edged.segments)).toBeLessThanOrEqual(R + 1);
+		expect(edged.lineCount).toBeGreaterThan(0);
+		expect(lineLength(edged.segments)).toBeLessThan(lineLength(raw.segments));
+	});
+
+	it('goes into a frame render: the export and the stage cut alike', () => {
+		const px = discPixels();
+		const params = { ...defaultParams(), resolution: 10 };
+		const frame = renderFrame(px, W, H, params, defaultCmyLayers(), PX_PER_MM, 0);
+		for (const entry of frame) {
+			for (const list of entry.segments) {
+				for (let k = 0; k < list.length; k += 2) {
+					expect(Math.hypot(list[k] - W / 2, list[k + 1] - H / 2)).toBeLessThanOrEqual(R + 1);
+				}
+			}
+		}
+	});
+});
+
+describe('finishLayer', () => {
+	const params = defaultParams();
+	const layer = defaultCmyLayers()[0];
+	const grid = adjustGrid(computeCellGrid(testPixels(W, H), W, H, params.resolution), params);
+	const { result } = segmentLayer(grid, layer, params);
+	const below = hatchLayer(layer, result, params, PX_PER_MM, null, null);
+	// the picture above: a 40 × 30 frame put in the middle of this one, turned
+	const above = placementMatrix({ cxMm: 60, cyMm: 45, widthMm: 40, rotation: 0.4 }, 40, 30, 1);
+	const insideAbove = (x: number, y: number) => {
+		const dx = x - 60;
+		const dy = y - 45;
+		const u = dx * Math.cos(0.4) + dy * Math.sin(0.4);
+		const v = -dx * Math.sin(0.4) + dy * Math.cos(0.4);
+		return Math.abs(u) < 20 - 0.01 && Math.abs(v) < 15 - 0.01;
+	};
+	const anyInside = (lists: ArrayLike<number>[], test: (x: number, y: number) => boolean) => {
+		for (const list of lists) {
+			for (let k = 0; k < list.length; k += 4) {
+				// ends and middle of every line
+				if (test(list[k], list[k + 1]) || test(list[k + 2], list[k + 3])) return true;
+				if (test((list[k] + list[k + 2]) / 2, (list[k + 1] + list[k + 3]) / 2)) return true;
+			}
+		}
+		return false;
+	};
+
+	it('leaves the lines alone when nothing lies above', () => {
+		const done = finishLayer(below, [], null);
+		expect(done.segments).toEqual(below.segments);
+		expect(done.lineCount).toBe(below.lineCount);
+	});
+
+	it('takes out everything under a plain picture, exactly', () => {
+		expect(anyInside(below.segments, insideAbove)).toBe(true);
+		const done = finishLayer(below, [coverOf(above, 40, 30, null, 'a')], null);
+		expect(anyInside(done.segments, insideAbove)).toBe(false);
+		expect(lineLength(done.segments)).toBeLessThan(lineLength(below.segments));
+		// the frame is 40 × 30 px of a 120 × 90 one: a ninth, give or take the tone
+		const gone = 1 - lineLength(done.segments) / lineLength(below.segments);
+		expect(gone).toBeGreaterThan(0.03);
+		expect(gone).toBeLessThan(0.35);
+	});
+
+	it('takes out only where a picture with a shape is', () => {
+		// the left half of the picture above is see-through
+		const alpha = new Uint8Array(40 * 30);
+		for (let y = 0; y < 30; y++) for (let x = 20; x < 40; x++) alpha[y * 40 + x] = 255;
+		const shape = { alpha, w: 40, h: 30 };
+		const whole = finishLayer(below, [coverOf(above, 40, 30, null, 'a')], null);
+		const half = finishLayer(below, [coverOf(above, 40, 30, shape, 'b')], null);
+		expect(lineLength(half.segments)).toBeGreaterThan(lineLength(whole.segments));
+		expect(lineLength(half.segments)).toBeLessThan(lineLength(below.segments));
+	});
+
+	it('wobbles what is left', () => {
+		const wobble = wobbleOptions({ ...params, handDrawn: true }, PX_PER_MM);
+		const done = finishLayer(below, [coverOf(above, 40, 30, null, 'a')], wobble);
+		expect(done.polylines?.length).toBe(done.segments.length);
 	});
 });
 

@@ -6,7 +6,7 @@
 import type { CellGrid } from '$lib/rstr2/grid';
 import type { LayerConfig } from '$lib/rstr2/layers';
 import type { Rstr2Params } from '$lib/rstr2/params';
-import type { HatchedLayer, LayerResult } from '$lib/rstr2/pipeline';
+import type { FrameShape, HatchedLayer, LayerResult } from '$lib/rstr2/pipeline';
 import type { Placement } from '$lib/rstr2/placement';
 import type { ParamSection, UndoStep } from '$lib/rstr2/sectionDice';
 import type { Rstr2Settings } from '$lib/rstr2/presets';
@@ -65,8 +65,17 @@ export class Picture {
 		/** draw only the subject */
 		on: false,
 		/** where the cut runs through the matte's soft edge, 0..1 */
-		edge: 0.5
+		edge: 0.5,
+		/** keep the other half: the background without its subject */
+		invert: false
 	});
+	/**
+	 * The other half of a subject and background pair, by id. The two share
+	 * source, crop, cut and place on the page, and differ in their look.
+	 */
+	linkId: string | null = $state(null);
+	/** where it lies, the pictures under it draw nothing */
+	knockOut = $state(true);
 	/**
 	 * The model's matte for the current source: matteSize × matteSize values
 	 * (255 = subject) stretched over the whole source. Null until the model
@@ -87,6 +96,14 @@ export class Picture {
 	pixelsW = $state(0);
 	pixelsH = $state(0);
 	previewBase: PreviewBase | null = $state.raw(null);
+	/**
+	 * Where the frame holds picture, for a frame with see-through parts
+	 * (a transparent image, a crop that leaves paper bare, a cut-out). Null
+	 * for a frame that is covered everywhere.
+	 */
+	shape: FrameShape | null = $state.raw(null);
+	/** counts shapes: goes up whenever the pixels were read anew */
+	shapeVersion = $state(0);
 	cellGrid: CellGrid | null = $state.raw(null);
 	adjustedGrid: CellGrid | null = $state.raw(null);
 	layerResults: LayerResult[] = $state.raw([]);
@@ -103,6 +120,11 @@ export class Picture {
 	frameLines: HatchedLayer[] = $state.raw([]);
 	/** `frameLines` holds a whole pass */
 	frameComplete = $state(false);
+	/**
+	 * On a page: the same lines at their place on the sheet, before the
+	 * pictures above take their share and before the wobble (not reactive)
+	 */
+	placed: HatchedLayer[] = [];
 	/** the frame `frameLines` was hatched in and its scale (not reactive) */
 	frameLinesW = 0;
 	frameLinesH = 0;
@@ -141,6 +163,7 @@ export class Picture {
 		this.matteCanvas = null;
 		this.frameMatte = null;
 		this.cutout.on = false;
+		this.cutout.invert = false;
 	}
 
 	constructor(id: string, settings: Rstr2Settings, baseline?: Rstr2Settings | null) {

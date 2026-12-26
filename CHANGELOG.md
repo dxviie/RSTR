@@ -12,6 +12,9 @@ Versions up to 2.3.0 were tagged after the fact, on the commit that was live at 
 
 ## Unreleased
 
+- Studio: a removed background can have its own style. The background select under the cut-out keeps the background as a second picture right under the subject, with its own pens and lines. Subject and background share crop, edge and place on the page.
+- Studio: a picture hides what lies under it. The lines of the pictures below stop at its edge, or at its outline for a cut-out or see-through image. A switch per picture turns that off.
+- Studio: lines end at the exact edge of a cut-out or see-through image. Before, the edge ran in steps along the sampling grid.
 - Studio: several pictures in one plot. The new strip at the top of the left column adds, copies, reorders and removes pictures. Each one has its own crop, background removal, adjustments, lines and layers, and all of them share one page. The SVG groups the lines by pen across pictures, and the PNG, plot time and plot orders cover the whole sheet.
 - Studio: on an output format, reposition now places the picture on the page. Drag to move it, scroll or pull a corner to size it, alt/⌥ + scroll or the handle above it to turn it, and nudge with the arrow keys. Double-click the picture to crop inside it. A crop you made before picking the format is kept, and the PNG of a page is between 1600 and 4096 px wide whatever the size of the input.
 - Studio: remove the background of an image. A switch in the image section finds the subject and leaves everything else as bare paper, with an edge control for the cut. The model runs in your browser, so the image stays on your device. It is fetched once, on first use.

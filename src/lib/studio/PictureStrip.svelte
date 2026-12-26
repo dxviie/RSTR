@@ -91,7 +91,9 @@
 			class:selected={picture.id === selectedId}
 			aria-pressed={picture.id === selectedId}
 			aria-label={`picture ${index + 1}${picture.inputName ? `: ${picture.inputName}` : ''}`}
-			title={`picture ${index + 1}: click to edit its settings`}
+			title={picture.cutout.invert
+				? `picture ${index + 1}, a background: click to edit its settings`
+				: `picture ${index + 1}: click to edit its settings`}
 			onclick={() => onselect(picture.id)}
 		>
 			{#if picture.inputImage && !picture.hatchReady}
@@ -99,6 +101,9 @@
 			{/if}
 			<canvas class:hidden={!picture.hatchReady} use:thumb={picture}></canvas>
 			<span class="badge">{index + 1}</span>
+			{#if picture.cutout.invert}
+				<span class="tag">bg</span>
+			{/if}
 		</button>
 	{/each}
 	<button
@@ -231,6 +236,18 @@
 		font-size: 0.6rem;
 		line-height: 1.05rem;
 		text-align: center;
+	}
+	.tag {
+		position: absolute;
+		right: 3px;
+		bottom: 3px;
+		padding: 0 0.22rem;
+		border-radius: 3px;
+		background: rgba(255, 255, 255, 0.9);
+		color: var(--ink);
+		font-family: 'mono-bold', monospace;
+		font-size: 0.55rem;
+		line-height: 0.9rem;
 	}
 	.actions {
 		display: flex;

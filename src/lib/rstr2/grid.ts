@@ -26,8 +26,13 @@ export interface CellGrid {
 	coverage?: Float32Array;
 }
 
-/** a cell counts as inside the picture from this share of covered pixels up */
-export const COVERAGE_INSIDE = 0.5;
+/**
+ * A cell counts as inside the picture as soon as any of its pixels is
+ * covered. Such a cell is hatched whole and its lines are trimmed to the
+ * picture's own shape afterwards (the pipeline's edgeLayer), so the outline
+ * follows the pixels and not the cells.
+ */
+export const COVERAGE_INSIDE = 1e-9;
 
 /**
  * Average the source pixels into a grid of `resolution` cells across. Rows
@@ -133,9 +138,9 @@ export const computeCellGrid = (
 };
 
 /**
- * The grid's cells as a segmentation mask: 1 for cells inside the picture
- * (covered for COVERAGE_INSIDE or more), 0 for the rest. Undefined for a
- * grid without coverage, which is inside everywhere.
+ * The grid's cells as a segmentation mask: 1 for cells that hold any of the
+ * picture, 0 for the rest. Undefined for a grid without coverage, which is
+ * inside everywhere.
  */
 export const insideMask = (grid: CellGrid): Uint8Array | undefined => {
 	const coverage = grid.coverage;

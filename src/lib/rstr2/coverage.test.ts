@@ -296,8 +296,9 @@ describe('computeCellGrid coverage', () => {
 		expect(grid.coverage![1]).toBe(1);
 	});
 
-	it('turns coverage into an inside mask at the halfway mark', () => {
-		expect(COVERAGE_INSIDE).toBe(0.5);
+	it('counts a cell as inside from its first covered pixel', () => {
+		expect(COVERAGE_INSIDE).toBeGreaterThan(0);
+		expect(COVERAGE_INSIDE).toBeLessThan(1e-6);
 		const grid = {
 			cols: 4,
 			rows: 1,
@@ -306,9 +307,9 @@ describe('computeCellGrid coverage', () => {
 			r: new Float32Array(4),
 			g: new Float32Array(4),
 			b: new Float32Array(4),
-			coverage: new Float32Array([0, 0.49, 0.5, 1])
+			coverage: new Float32Array([0, 0.01, 0.5, 1])
 		};
-		expect(Array.from(insideMask(grid)!)).toEqual([0, 0, 1, 1]);
+		expect(Array.from(insideMask(grid)!)).toEqual([0, 1, 1, 1]);
 	});
 });
 
@@ -638,9 +639,9 @@ describe('buildRegionGeometries with outside cells', () => {
 
 describe('coverage from pixels to regions', () => {
 	it('a picture with a see-through border is hatched inside the border only', () => {
-		// 60x40 image, 6 px see-through all round, a two-tone picture inside
+		// 60x39 image, 6 px see-through all round, a two-tone picture inside
 		const w = 60;
-		const h = 40;
+		const h = 39;
 		const px = new Uint8ClampedArray(w * h * 4);
 		for (let y = 0; y < h; y++) {
 			for (let x = 0; x < w; x++) {

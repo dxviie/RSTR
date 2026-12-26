@@ -105,16 +105,18 @@ const scaledAlpha = (source: HTMLCanvasElement, w: number, h: number): Float32Ar
  * A copy of frame pixels with the background cut away: every pixel whose
  * matte value is under the threshold (0..255) turns fully transparent, the
  * rest keep their own alpha. The cell grid then treats the cut part like
- * any other paper the picture does not cover.
+ * any other paper the picture does not cover. `invert` keeps the other
+ * half: the background without its subject.
  */
 export const cutPixels = (
 	pixels: Uint8ClampedArray,
 	matte: Uint8ClampedArray,
-	threshold: number
+	threshold: number,
+	invert = false
 ): Uint8ClampedArray => {
 	const out = new Uint8ClampedArray(pixels);
 	for (let i = 0, p = 3; i < matte.length; i++, p += 4) {
-		if (matte[i] < threshold) out[p] = 0;
+		if (matte[i] < threshold !== invert) out[p] = 0;
 	}
 	return out;
 };

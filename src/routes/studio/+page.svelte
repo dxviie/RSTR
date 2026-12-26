@@ -68,7 +68,17 @@
 		type ParamSection
 	} from '$lib/rstr2/sectionDice';
 	import { polylinesToSegments } from '$lib/rstr2/handDrawn';
-	import { effectiveHatch, renderFrame, type SheetPlacement } from '$lib/rstr2/pipeline';
+	import {
+		type Cover,
+		coverOf,
+		effectiveHatch,
+		finishLayer,
+		type FrameShape,
+		renderFrame,
+		shapeTest,
+		type SheetPlacement,
+		wobbleOptions
+	} from '$lib/rstr2/pipeline';
 	import {
 		applyAffine,
 		applyPlacementGesture,
@@ -382,6 +392,36 @@
 					pxPerMm: sheetPxPerMm
 				}
 			: null;
+	/** the other half of a subject and background pair, if the picture has one */
+	const partnerOf = (picture: Picture): Picture | null =>
+		picture.linkId ? (pictures.find((other) => other.id === picture.linkId) ?? null) : null;
+
+	/**
+	 * What the pictures above this one hide of it. A plain picture hides its
+	 * whole frame, one with a shape (a cut-out, a transparent image) only
+	 * where it is. The two halves of a pair never hide each other: they
+	 * share one edge. `without` leaves pictures out, for the preview of a
+	 * page while they are being moved.
+	 */
+	const coversFor = (picture: Picture, without: Picture[] = []): Cover[] => {
+		const covers: Cover[] = [];
+		if (!resolvedFormat || !sheetPxPerMm) return covers;
+		for (let i = pictures.indexOf(picture) + 1; i < pictures.length; i++) {
+			const above = pictures[i];
+			if (!above.knockOut || !above.srcWidth) continue;
+			if (above.linkId === picture.id || without.includes(above)) continue;
+			const matrix = placementMatrix(
+				above.placement,
+				above.srcWidth,
+				above.srcHeight,
+				sheetPxPerMm
+			);
+			const key = `${above.id}:${above.shapeVersion}:${JSON.stringify(matrix)}`;
+			covers.push(coverOf(matrix, above.srcWidth, above.srcHeight, above.shape, key));
+		}
+		return covers;
+	};
+
 	// frame px per mm of paper: the picture's own printed width on a page,
 	// the output width setting without one
 	const framePxPerMm = (picture: Picture): number => {
@@ -553,6 +593,8 @@
 	// strip at the top of the left pane picks the one the panes work on.
 
 	let addInput: HTMLInputElement | undefined = $state();
+	const KNOCK_OUT_TIP =
+		'where this picture lies over the ones before it, their lines are left out, as if it were a paper cut-out. A cut-out or see-through image only hides where it is. Off: the lines of both are drawn, one over the other.';
 
 	/**
 	 * Several pictures need a page to sit on. When none is on, pick the
@@ -641,6 +683,8 @@
 		Object.assign(copy.view, source.view);
 		copy.cutout.on = source.cutout.on;
 		copy.cutout.edge = source.cutout.edge;
+		copy.cutout.invert = source.cutout.invert;
+		copy.knockOut = source.knockOut;
 		if (source.matte) copy.setMatte(source.matte, source.matteSize);
 		const step = Math.min(page.wMm, page.hMm) * 0.05;
 		Object.assign(copy.placement, source.placement, {
@@ -656,14 +700,20 @@
 
 	const removePicture = (id: string) => {
 		const index = pictures.findIndex((picture) => picture.id === id);
-		if (index < 0 || pictures.length <= 1) return;
+		// the last picture stays, and so does a subject whose background is the only other one
+		const partner = index >= 0 ? partnerOf(pictures[index]) : null;
+		const leaves = partner && !pictures[index].cutout.invert ? 2 : 1;
+		if (index < 0 || pictures.length <= leaves) return;
 		clearTimeout(cropIdleTimer);
 		if (cropActive) commitView();
-		const [gone] = pictures.splice(index, 1);
+		// a subject takes its background part along; a part leaves its subject behind
+		dropLink(pictures[index]);
+		const at = pictures.findIndex((picture) => picture.id === id);
+		const [gone] = pictures.splice(at, 1);
 		cutoutJob.cancelFor(gone);
 		cropInside = false;
-		if (selectedId === id) {
-			selectedId = pictures[Math.min(index, pictures.length - 1)].id;
+		if (!pictures.some((picture) => picture.id === selectedId)) {
+			selectedId = pictures[Math.min(at, pictures.length - 1)].id;
 			selectedPreset = '';
 		}
 	};
@@ -933,6 +983,8 @@
 
 	/** a picture's crop and cut-out belong to the source they were made on */
 	const resetPictureView = (picture: Picture) => {
+		// a pair is two cuts of one source
+		dropLink(picture);
 		cutoutJob.cancelFor(picture);
 		if (picture === pic) cutoutJob.clearNotes();
 		picture.clearMatte();
@@ -1067,7 +1119,12 @@
 		picture.pixelsW = w;
 		picture.pixelsH = h;
 		picture.pixels = frame.matte
-			? cutPixels(frame.pixels, frame.matte, matteThreshold(picture.cutout.edge))
+			? cutPixels(
+					frame.pixels,
+					frame.matte,
+					matteThreshold(picture.cutout.edge),
+					picture.cutout.invert
+				)
 			: frame.pixels;
 		picture.previewBase = frame.previewBase;
 	};
@@ -1145,6 +1202,8 @@
 		if (!on) {
 			cutoutJob.cancelFor(picture);
 			if (!picture.cutout.on) return;
+			// no cut, no background of its own
+			dropLink(picture);
 			picture.cutout.on = false;
 			extractSourcePixels(picture);
 			return;
@@ -1163,10 +1222,95 @@
 		if (edgeRaf) return;
 		edgeRaf = requestAnimationFrame(() => {
 			edgeRaf = 0;
-			if (!pic.cutout.on || !pic.framePixels || !pic.frameMatte) return;
-			pic.pixels = cutPixels(pic.framePixels, pic.frameMatte, matteThreshold(pic.cutout.edge));
+			recut(pic);
+			// a background part is cut along the same edge, from the other side
+			const partner = partnerOf(pic);
+			if (!partner) return;
+			partner.cutout.edge = pic.cutout.edge;
+			recut(partner);
 		});
 	};
+
+	/** cut the frame already read again, after the edge moved */
+	const recut = (picture: Picture) => {
+		if (!picture.cutout.on || !picture.framePixels || !picture.frameMatte) return;
+		picture.pixels = cutPixels(
+			picture.framePixels,
+			picture.frameMatte,
+			matteThreshold(picture.cutout.edge),
+			picture.cutout.invert
+		);
+	};
+
+	// A cut-out leaves a subject and a background. "Its own style" keeps the
+	// background as a second picture right under the subject: same source,
+	// crop, edge and place on the page, cut from the other side, with a look
+	// of its own. The two stay together until the background goes again.
+	const addBackgroundPart = (subject: Picture) => {
+		if (subject.linkId || !subject.matte || !subject.srcWidth || videoSrc) return;
+		ensurePage();
+		if (!currentPage()) return;
+		const part = newPicture(subject);
+		part.inputName = subject.inputName;
+		Object.assign(part.view, subject.view);
+		Object.assign(part.placement, subject.placement);
+		part.cutout.on = true;
+		part.cutout.edge = subject.cutout.edge;
+		part.cutout.invert = true;
+		part.setMatte(subject.matte, subject.matteSize);
+		part.knockOut = subject.knockOut;
+		// its image loads like any other, but what it came with stays
+		part.keepStateOnLoad = true;
+		part.linkId = subject.id;
+		subject.linkId = part.id;
+		part.inputImage = subject.inputImage;
+		pictures.splice(pictures.indexOf(subject), 0, part);
+		// its look is what there is to set next
+		selectPicture(part.id);
+	};
+
+	/** undo the pair a picture is in: a subject loses its background part, a part becomes a picture of its own */
+	const dropLink = (picture: Picture) => {
+		const partner = partnerOf(picture);
+		picture.linkId = null;
+		if (!partner) return;
+		partner.linkId = null;
+		if (picture.cutout.invert) return;
+		const index = pictures.indexOf(partner);
+		if (index >= 0) pictures.splice(index, 1);
+		if (selectedId === partner.id) selectedId = picture.id;
+	};
+
+	// the selected subject's background part, and the other way round
+	const backgroundPart = $derived(pic.cutout.invert ? null : partnerOf(pic));
+	const subjectOfPart = $derived(pic.cutout.invert ? partnerOf(pic) : null);
+	const CUTOUT_BACKGROUND_TIP =
+		'what happens to the part that was cut away. Blank paper draws nothing there. Its own style keeps the background as a second picture under the subject, with settings of its own: other pens, other lines, or the same ones at another angle.';
+
+	const setBackgroundStyle = (own: boolean) => {
+		if (own) addBackgroundPart(pic);
+		else dropLink(pic);
+	};
+
+	// The halves of a pair share crop and place. Whichever is selected is the
+	// one the gestures change; the other follows once a gesture has landed.
+	$effect(() => {
+		const partner = partnerOf(pic);
+		if (!partner || cropActive) return;
+		const placement = { ...pic.placement };
+		const next = { ...pic.view };
+		untrack(() => {
+			if (!placementsEqual(partner.placement, placement)) {
+				Object.assign(partner.placement, placement);
+			}
+			const moved = (Object.keys(next) as (keyof typeof next)[]).some(
+				(key) => partner.view[key] !== next[key]
+			);
+			if (!moved) return;
+			Object.assign(partner.view, next);
+			extractSourcePixels(partner);
+		});
+	});
 
 	const cutoutProgress = $derived.by(() => {
 		if (cutoutJob.phase === 'download') {
@@ -1276,10 +1420,58 @@
 		ctx.fillStyle = PAPER_COLOR;
 		ctx.fillRect(0, 0, canvas.width, canvas.height);
 		setInkStyle(ctx);
-		for (const picture of pictures) {
-			if (picture === pic) continue;
-			for (const layer of picture.lines) strokeLayer(ctx, layer);
+		const held = heldPictures();
+		const top = Math.max(...held.map((picture) => pictures.indexOf(picture)));
+		for (const [index, picture] of pictures.entries()) {
+			if (held.includes(picture)) continue;
+			// what the held pictures hid comes back while they are on the move
+			const hidden = index < top && picture.frameComplete && held.some((one) => one.knockOut);
+			const lines = hidden
+				? picture.placed.map((layer) =>
+						finishLayer(
+							layer,
+							coversFor(picture, held),
+							wobbleOptions(picture.params, sheetPxPerMm)
+						)
+					)
+				: picture.lines;
+			for (const layer of lines) strokeLayer(ctx, layer);
 		}
+	};
+
+	/** what a gesture moves: the selected picture, with the other half of its pair, bottom first */
+	const heldPictures = (): Picture[] => {
+		const partner = partnerOf(pic);
+		if (!partner) return [pic];
+		return pictures.indexOf(partner) < pictures.indexOf(pic) ? [partner, pic] : [pic, partner];
+	};
+
+	// paper in the shape of a picture, to lay under its lines while it moves
+	const shapePaperCache = new WeakMap<FrameShape, HTMLCanvasElement>();
+	const shapePaper = (shape: FrameShape): HTMLCanvasElement => {
+		const cached = shapePaperCache.get(shape);
+		if (cached) return cached;
+		const scale = Math.min(1, 1024 / Math.max(shape.w, shape.h));
+		const canvas = document.createElement('canvas');
+		canvas.width = Math.max(1, Math.round(shape.w * scale));
+		canvas.height = Math.max(1, Math.round(shape.h * scale));
+		const ctx = canvas.getContext('2d');
+		if (ctx) {
+			const image = ctx.createImageData(canvas.width, canvas.height);
+			for (let y = 0, p = 0; y < canvas.height; y++) {
+				const row = Math.min(shape.h - 1, Math.floor((y + 0.5) / scale)) * shape.w;
+				for (let x = 0; x < canvas.width; x++, p += 4) {
+					const a = shape.alpha[row + Math.min(shape.w - 1, Math.floor((x + 0.5) / scale))];
+					image.data[p] = 255;
+					image.data[p + 1] = 254;
+					image.data[p + 2] = 247;
+					image.data[p + 3] = a >= 128 ? 255 : 0;
+				}
+			}
+			ctx.putImageData(image, 0, 0);
+		}
+		shapePaperCache.set(shape, canvas);
+		return canvas;
 	};
 
 	/**
@@ -1319,8 +1511,21 @@
 			ctx.transform(v.a, v.b, v.c, v.d, v.e, v.f);
 			ctx.drawImage(src, 0, 0, srcWidth, srcHeight);
 		} else {
-			setInkStyle(ctx);
-			for (const layer of pic.frameLines) strokeLayer(ctx, layer);
+			for (const [index, picture] of heldPictures().entries()) {
+				// the first one down lays paper over what it hides
+				if (index === 0 && picture.knockOut && pictures.indexOf(picture) > 0) {
+					ctx.globalAlpha = 1;
+					ctx.globalCompositeOperation = 'source-over';
+					if (picture.shape) ctx.drawImage(shapePaper(picture.shape), 0, 0, srcWidth, srcHeight);
+					else {
+						ctx.fillStyle = PAPER_COLOR;
+						ctx.fillRect(0, 0, srcWidth, srcHeight);
+					}
+				}
+				if (!picture.frameComplete || picture.frameLinesW !== srcWidth) continue;
+				setInkStyle(ctx);
+				for (const layer of picture.frameLines) strokeLayer(ctx, layer);
+			}
 		}
 		ctx.restore();
 		if (!withGrid) return;
@@ -1384,9 +1589,14 @@
 			const picture = pictures[i];
 			if (!picture.srcWidth) continue;
 			const placement = picture === pic ? placementNow : picture.placement;
-			if (pointInPlacement(placement, picture.srcWidth, picture.srcHeight, at.x, at.y)) {
-				return picture;
-			}
+			if (!pointInPlacement(placement, picture.srcWidth, picture.srcHeight, at.x, at.y)) continue;
+			if (!picture.shape) return picture;
+			// a picture with a shape is only there where it is
+			const toFrame = invertAffine(
+				placementMatrix(placement, picture.srcWidth, picture.srcHeight, 1)
+			);
+			const q = applyAffine(toFrame, at.x, at.y);
+			if (shapeTest(picture.shape)(q.x, q.y)) return picture;
 		}
 		return null;
 	};
@@ -2244,7 +2454,7 @@
 			// the others, faintly, while pictures are being placed
 			others: placing
 				? pictures
-						.filter((picture) => picture !== pic && picture.srcWidth)
+						.filter((picture) => picture !== pic && picture.id !== pic.linkId && picture.srcWidth)
 						.map((picture) => ({
 							id: picture.id,
 							outline: points(
@@ -2318,6 +2528,7 @@
 		// real reads: the cut moves with the switch and the edge slider
 		const matte = pic.cutout.on ? base.matte : null;
 		const edge = pic.cutout.edge;
+		const invert = pic.cutout.invert;
 		for (let i = 0, p = 0; i < base.w * base.h; i++, p += 4) {
 			// where the frame holds no picture the paper stays as it is:
 			// the adjustments have nothing to change there
@@ -2329,7 +2540,7 @@
 				continue;
 			}
 			// what the cut-out removes stays visible, washed out towards paper
-			const keep = matte !== null && matte[i] < edge ? CUT_PREVIEW_KEEP : 1;
+			const keep = matte !== null && matte[i] < edge !== invert ? CUT_PREVIEW_KEEP : 1;
 			data[p] = (r[i] * keep + 1 - keep) * 255;
 			data[p + 1] = (g[i] * keep + 1 - keep) * 255;
 			data[p + 2] = (b[i] * keep + 1 - keep) * 255;
@@ -3617,6 +3828,7 @@
 		sheet={sheetFor(picture)}
 		sheetW={imgWidth}
 		sheetH={imgHeight}
+		covers={coversFor(picture)}
 		onsource={onPictureSource}
 	/>
 {/each}
@@ -3809,6 +4021,12 @@
 					onremove={removePicture}
 					onmove={movePicture}
 				/>
+				{#if pictures.length > 1}
+					<label class="check-row" title={KNOCK_OUT_TIP}>
+						<input type="checkbox" bind:checked={pic.knockOut} />
+						<span>hides what lies under it</span>
+					</label>
+				{/if}
 				<input
 					bind:this={addInput}
 					type="file"
@@ -3884,84 +4102,110 @@
 						/>
 					</label>
 				{/each}
-				<div class="cutout picture-only">
-					<label
-						class="check-row"
-						class:off={!cutoutAvailable}
-						title={videoSrc ? 'background removal works on still images, not on video' : CUTOUT_TIP}
-					>
-						<input
-							type="checkbox"
-							checked={pic.cutout.on || cutoutJob.busy}
-							disabled={!cutoutAvailable}
-							onchange={(event) => setCutout(event.currentTarget.checked)}
-						/>
-						<span>remove background</span>
-						{#if cutoutAvailable && !pic.matte && !cutoutJob.busy && cutoutJob.cached === false}
-							<span class="cutout-size">{CUTOUT_DOWNLOAD_LABEL}, once</span>
-						{/if}
-					</label>
-					{#if cutoutJob.busy}
-						<div class="seq-progress">
-							<div class="seq-progress-bar" class:pulse={cutoutJob.phase !== 'download'}>
-								<div class="seq-progress-fill" style={`width: ${cutoutFraction * 100}%`}></div>
+				{#if pic.cutout.invert}
+					<div class="cutout picture-only">
+						<p class="cutout-note">
+							{#if subjectOfPart}
+								this is the background of picture {pictures.indexOf(subjectOfPart) + 1}: what its
+								cut-out leaves. The two share crop, edge and place.
+								<button class="link-btn" onclick={() => selectPicture(subjectOfPart.id)}>
+									go to the subject
+								</button>
+							{:else}
+								this is a background on its own: an image with its subject cut away.
+							{/if}
+						</p>
+					</div>
+				{:else}
+					<div class="cutout picture-only">
+						<label
+							class="check-row"
+							class:off={!cutoutAvailable}
+							title={videoSrc
+								? 'background removal works on still images, not on video'
+								: CUTOUT_TIP}
+						>
+							<input
+								type="checkbox"
+								checked={pic.cutout.on || cutoutJob.busy}
+								disabled={!cutoutAvailable}
+								onchange={(event) => setCutout(event.currentTarget.checked)}
+							/>
+							<span>remove background</span>
+							{#if cutoutAvailable && !pic.matte && !cutoutJob.busy && cutoutJob.cached === false}
+								<span class="cutout-size">{CUTOUT_DOWNLOAD_LABEL}, once</span>
+							{/if}
+						</label>
+						{#if cutoutJob.busy}
+							<div class="seq-progress">
+								<div class="seq-progress-bar" class:pulse={cutoutJob.phase !== 'download'}>
+									<div class="seq-progress-fill" style={`width: ${cutoutFraction * 100}%`}></div>
+								</div>
+								<span class="seq-progress-text">{cutoutProgress}</span>
+								<button
+									class="icon-btn remove"
+									onclick={() => cutoutJob.cancel()}
+									title="stop: nothing half-done is kept"
+									aria-label="stop removing the background">✕</button
+								>
 							</div>
-							<span class="seq-progress-text">{cutoutProgress}</span>
-							<button
-								class="icon-btn remove"
-								onclick={() => cutoutJob.cancel()}
-								title="stop: nothing half-done is kept"
-								aria-label="stop removing the background">✕</button
-							>
-						</div>
-						{#if cutoutJob.phase === 'download'}
+							{#if cutoutJob.phase === 'download'}
+								<p class="cutout-note">
+									fetching the model{cutoutJob.source === 'upstream'
+										? ' from huggingface.co and jsdelivr.net'
+										: ''}, once. your image stays on this device.
+								</p>
+							{/if}
+						{:else if cutoutJob.phase === 'error'}
+							<p class="cutout-note cutout-error" role="alert">{cutoutJob.error}</p>
+						{:else if pic.cutout.on && cutoutJob.unsure}
 							<p class="cutout-note">
-								fetching the model{cutoutJob.source === 'upstream'
-									? ' from huggingface.co and jsdelivr.net'
-									: ''}, once. your image stays on this device.
+								the model found no clear subject in this image, so the cut may be patchy.
 							</p>
 						{/if}
-					{:else if cutoutJob.phase === 'error'}
-						<p class="cutout-note cutout-error" role="alert">{cutoutJob.error}</p>
-					{:else if pic.cutout.on && cutoutJob.unsure}
-						<p class="cutout-note">
-							the model found no clear subject in this image, so the cut may be patchy.
-						</p>
-					{/if}
-					{#if pic.cutout.on}
-						<label class="slider-row" title={CUTOUT_EDGE_TIP}>
-							<span>edge</span>
-							<input
-								type="range"
-								min="0.05"
-								max="0.95"
-								step="0.01"
-								bind:value={pic.cutout.edge}
-								use:inkRange={pic.cutout.edge}
-								onpointerdown={noteCutoutEdge}
-								oninput={noteCutoutEdge}
-							/>
-							<input
-								type="number"
-								min="0.05"
-								max="0.95"
-								step="0.01"
-								bind:value={pic.cutout.edge}
-								oninput={noteCutoutEdge}
-							/>
-						</label>
-						<label
-							class="select-row"
-							title="what happens to the part that was cut away. Giving it a style of its own comes with several pictures in one plot."
-						>
-							<span>background</span>
-							<select disabled>
-								<option selected>blank paper</option>
-								<option>its own style</option>
-							</select>
-						</label>
-					{/if}
-				</div>
+						{#if pic.cutout.on}
+							<label class="slider-row" title={CUTOUT_EDGE_TIP}>
+								<span>edge</span>
+								<input
+									type="range"
+									min="0.05"
+									max="0.95"
+									step="0.01"
+									bind:value={pic.cutout.edge}
+									use:inkRange={pic.cutout.edge}
+									onpointerdown={noteCutoutEdge}
+									oninput={noteCutoutEdge}
+								/>
+								<input
+									type="number"
+									min="0.05"
+									max="0.95"
+									step="0.01"
+									bind:value={pic.cutout.edge}
+									oninput={noteCutoutEdge}
+								/>
+							</label>
+							<label class="select-row" title={CUTOUT_BACKGROUND_TIP}>
+								<span>background</span>
+								<select
+									value={pic.linkId ? 'own' : 'paper'}
+									onchange={(event) => setBackgroundStyle(event.currentTarget.value === 'own')}
+								>
+									<option value="paper">blank paper</option>
+									<option value="own">its own style</option>
+								</select>
+							</label>
+							{#if backgroundPart}
+								<p class="cutout-note">
+									the background is picture {pictures.indexOf(backgroundPart) + 1} now.
+									<button class="link-btn" onclick={() => selectPicture(backgroundPart.id)}>
+										edit its look
+									</button>
+								</p>
+							{/if}
+						{/if}
+					</div>
+				{/if}
 			</section>
 
 			{#if videoSrc}
@@ -6224,6 +6468,18 @@
 	}
 	.cutout-error {
 		color: #c53030;
+	}
+	/* an inline action that reads as a link; .app button forces the font */
+	.cutout-note .link-btn {
+		display: inline;
+		padding: 0;
+		border: 0;
+		background: none;
+		color: var(--ink);
+		font-family: inherit !important;
+		font-size: inherit !important;
+		text-decoration: underline;
+		cursor: pointer;
 	}
 	.cutout .select-row > span {
 		width: 6rem;

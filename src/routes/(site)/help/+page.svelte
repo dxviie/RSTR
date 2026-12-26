@@ -231,9 +231,9 @@
 			<dt>transparent images</dt>
 			<dd>
 				A PNG or WebP with a see-through background keeps its shape. Where the image is transparent,
-				RSTR draws nothing at all, on every layer, and the regions follow the edge of what is there.
-				The same goes for any paper the input does not reach: beside an image that sits inside a
-				page format, or past the corners of a rotated crop.
+				RSTR draws nothing at all, on every layer, and the lines end exactly at the edge of what is
+				there. The same goes for any paper the input does not reach: beside an image that sits
+				inside a page format, or past the corners of a rotated crop.
 			</dd>
 			<dt>remove background</dt>
 			<dd>
@@ -251,9 +251,20 @@
 			<dd>
 				Where the cut runs through the soft rim of the subject. Lower keeps more of the fringe
 				(hair, fur, soft shadows), higher cuts closer in. While you move it, the render shows the
-				image with the removed part washed out. The cut follows the sampling grid, so a higher
-				segmentation resolution gives a finer outline. Moving or zooming the image with reposition
-				keeps the cut-out in place on the subject.
+				image with the removed part washed out. The lines end at the cut itself, pixel for pixel,
+				whatever the segmentation resolution. Moving or zooming the image with reposition keeps the
+				cut-out in place on the subject.
+			</dd>
+			<dt>background</dt>
+			<dd>
+				What happens to the part that was cut away. <em>Blank paper</em> draws nothing there.
+				<em>Its own style</em> keeps the background as a picture of its own, right under the
+				subject: the same image, cut from the other side. It shows up in the picture strip with a
+				<em>bg</em> tag and has settings of its own, so the background can take other pens, another
+				line direction or a coarser segmentation than the subject. The two halves share crop, edge
+				and place on the page. Move or crop either one and the other follows. Like any second
+				picture it needs an output format, and one is turned on if none was. Choosing
+				<em>blank paper</em> again removes it.
 			</dd>
 			<dt>input thumbnail</dt>
 			<dd>Hold it down to peek at the input with the adjustments below applied.</dd>
@@ -302,9 +313,12 @@
 				layers. Those sections show the number of the picture they belong to, and presets, dice,
 				reset and undo work on that picture only. Output width, format and margin belong to the
 				sheet. Pictures further right in the strip are drawn later, on top;
-				<em>◂ ▸</em> move the selected one through that order. Where pictures overlap, both are
-				drawn, lines over lines. <em>✕</em> removes the selected picture on the second click. A video
-				takes the plot for itself and cannot be combined with other pictures.
+				<em>◂ ▸</em> move the selected one through that order. A picture hides what lies under it,
+				like one sheet of paper on another: the lines of the pictures before it stop at its edge. A
+				cut-out or see-through image only hides where it is. Untick
+				<em>hides what lies under it</em>
+				for the selected picture to draw both, lines over lines. <em>✕</em> removes the selected picture
+				on the second click. A video takes the plot for itself and cannot be combined with other pictures.
 			</dd>
 			<dt>brightness / contrast</dt>
 			<dd>Brighten or darken the image, and push contrast around mid grey, before segmentation.</dd>
