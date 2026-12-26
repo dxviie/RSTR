@@ -24,10 +24,10 @@
 		{ id: 'dice', title: 'dice, reset & locks' },
 		{
 			id: 'image',
-			title: 'image',
+			title: 'layers & adjust',
 			num: 1,
 			color: '#e63946',
-			blurb: 'load a picture or video and tune it before tracing.'
+			blurb: 'the pictures of the plot, and the tuning of each before tracing.'
 		},
 		{
 			id: 'video',
@@ -58,11 +58,11 @@
 			blurb: 'apply a built-in look, or save and share your own.'
 		},
 		{
-			id: 'layers',
-			title: 'layers',
+			id: 'pens',
+			title: 'pens',
 			num: 6,
 			color: '#06a77d',
-			blurb: 'one pen per layer, with its color, channel, hatch angles and overrides.'
+			blurb: 'one card per pen, with its color, channel, hatch angles and overrides.'
 		},
 		{
 			id: 'export',
@@ -125,7 +125,7 @@
 	<title>RSTR help: what every setting does</title>
 	<meta
 		name="description"
-		content="What every RSTR setting does: image adjustments, segmentation, lines, layers, presets, export and plot time, plus the prep tool and the classic app."
+		content="What every RSTR setting does: picture layers, image adjustments, segmentation, lines, pens, presets, export and plot time, plus the prep tool and the classic app."
 	/>
 </svelte:head>
 
@@ -163,7 +163,7 @@
 		<a href="/help/studio-sections.webp" target="_blank" rel="noopener">
 			<img
 				src="/help/studio-sections.webp"
-				alt="the RSTR studio on desktop with its sections outlined and numbered: 1 source and adjustments, 2 video, 3 segmentation and 4 lines on the left, 5 presets, 6 layers, 7 export and 8 stats on the right, the render in the middle"
+				alt="the RSTR studio on desktop with its sections outlined and numbered: 1 layers and adjustments, 2 video, 3 segmentation and 4 lines on the left, 5 presets, 6 pens, 7 export and 8 stats on the right, the render in the middle"
 				width="2000"
 				height="1405"
 			/>
@@ -189,8 +189,8 @@
 		<dl>
 			<dt>dice</dt>
 			<dd>
-				Segmentation, lines and layers each have a dice. It rolls that section and leaves the rest
-				of your look alone.
+				Segmentation, lines and pens each have a dice. It rolls that section and leaves the rest of
+				your look alone.
 			</dd>
 			<dt>undo</dt>
 			<dd>
@@ -210,28 +210,35 @@
 				preset still replaces it. Pen width starts out locked, because it's the pen in your plotter.
 				Locks are remembered in this browser.
 			</dd>
-			<dt>layers dice options</dt>
+			<dt>pens dice options</dt>
 			<dd>
-				The button next to the layers dice picks what a roll may change: inks, channels, angles,
-				line overrides and the layer count. "Only pen sets that exist" takes the inks, channels and
-				pen width from a built-in preset instead, so the result stays plottable with pens that are
+				The button next to the pens dice picks what a roll may change: inks, channels, angles, line
+				overrides and the pen count. "Only pen sets that exist" takes the inks, channels and pen
+				width from a built-in preset instead, so the result stays plottable with pens that are
 				really out there.
 			</dd>
 		</dl>
 	</section>
 
 	<section id="image">
-		<h2>image</h2>
+		<h2>layers & adjust</h2>
 		<dl>
-			<dt>browse / drop</dt>
+			<dt>layers</dt>
 			<dd>
-				Load an image or video from your device, or drop it straight onto the render. Nothing is
-				uploaded. It all runs in your browser.
+				The list at the top of the left column holds the pictures of the plot, one row each, with
+				the top of the stack first. A plot starts with one. Click a row to select that picture: its
+				row opens, and the sections below it show that picture's settings.
+			</dd>
+			<dt>replace / drop</dt>
+			<dd>
+				<em>⇄ replace</em> in the selected row loads another image or video from your device for that
+				picture. You can also drop one straight onto the render. Nothing is uploaded. It all runs in your
+				browser.
 			</dd>
 			<dt>transparent images</dt>
 			<dd>
 				A PNG or WebP with a see-through background keeps its shape. Where the image is transparent,
-				RSTR draws nothing at all, on every layer, and the lines end exactly at the edge of what is
+				RSTR draws nothing at all, with any pen, and the lines end exactly at the edge of what is
 				there. The same goes for any paper the input does not reach: beside an image that sits
 				inside a page format, or past the corners of a rotated crop.
 			</dd>
@@ -259,15 +266,18 @@
 			<dd>
 				What happens to the part that was cut away. <em>Blank paper</em> draws nothing there.
 				<em>Its own style</em> keeps the background as a picture of its own, right under the
-				subject: the same image, cut from the other side. It shows up in the picture strip with a
-				<em>bg</em> tag and has settings of its own, so the background can take other pens, another
-				line direction or a coarser segmentation than the subject. The two halves share crop, edge
-				and place on the page. Move or crop either one and the other follows. Like any second
-				picture it needs an output format, and one is turned on if none was. Choosing
-				<em>blank paper</em> again removes it.
+				subject: the same image, cut from the other side. It shows up in the layers list as
+				<em>its background</em>, tucked under the subject, and has settings of its own, so the
+				background can take other pens, another line direction or a coarser segmentation than the
+				subject. The two halves share crop, edge and place on the page. Move or crop either one and
+				the other follows. Like any second picture it needs an output format, and one is turned on
+				if none was. Choosing
+				<em>blank paper</em> again removes it, and so does the ✕ on its row.
 			</dd>
-			<dt>input thumbnail</dt>
-			<dd>Hold it down to peek at the input with the adjustments below applied.</dd>
+			<dt>the eye</dt>
+			<dd>
+				Hold the eye in the title of <em>adjust</em> to peek at the input with the adjustments applied.
+			</dd>
 			<dt>zoom in</dt>
 			<dd>
 				Look at the lines up close, right on the render. Scroll to zoom on the cursor (a trackpad
@@ -304,21 +314,21 @@
 			</dd>
 			<dt>several pictures</dt>
 			<dd>
-				The strip at the top of the left column holds the pictures of the plot. <em>+</em> adds
-				another image, and so does dropping one on the render once there are two.
-				<em>⧉ copy</em> duplicates the selected picture with everything it has. Pictures share one
-				page, so the second picture turns an output format on if none was, and the format stays on
-				while there is more than one. Click a picture in the strip or on the render to select it.
-				Each picture has its own crop, background removal, adjustments, segmentation, lines and
-				layers. Those sections show the number of the picture they belong to, and presets, dice,
-				reset and undo work on that picture only. Output width, format and margin belong to the
-				sheet. Pictures further right in the strip are drawn later, on top;
-				<em>◂ ▸</em> move the selected one through that order. A picture hides what lies under it,
-				like one sheet of paper on another: the lines of the pictures before it stop at its edge. A
-				cut-out or see-through image only hides where it is. Untick
+				<em>+ add picture</em> under the list adds another image, and so does dropping one on the
+				render once there are two. <em>⧉ copy</em> duplicates the selected picture with everything
+				it has. Pictures share one page, so the second picture turns an output format on if none
+				was, and the format stays on while there is more than one. Click a picture in the list or on
+				the render to select it. Each picture has its own crop, background removal, adjustments,
+				segmentation, lines and pens. Those sections show the number of the picture they belong to,
+				and presets, dice, reset and undo work on that picture only. Output width, format and margin
+				belong to the sheet. The list reads like the stack: the top row lies on top and is drawn
+				last. <em>▲ ▼</em> move a picture through that order, and a background moves along with its
+				subject. A picture hides what lies under it, like one sheet of paper on another: the lines
+				of the pictures below it stop at its edge. A cut-out or see-through image only hides where
+				it is. Untick
 				<em>hides what lies under it</em>
-				for the selected picture to draw both, lines over lines. <em>✕</em> removes the selected picture
-				on the second click. A video takes the plot for itself and cannot be combined with other pictures.
+				in the selected row to draw both, lines over lines. <em>✕</em> removes a picture on the second
+				click. A video takes the plot for itself and cannot be combined with other pictures.
 			</dd>
 			<dt>brightness / contrast</dt>
 			<dd>Brighten or darken the image, and push contrast around mid grey, before segmentation.</dd>
@@ -396,7 +406,7 @@
 		<h2>lines</h2>
 		<dl>
 			<dt>pen width (mm)</dt>
-			<dd>Physical line width used for rendering and spacing math. Layers can override it.</dd>
+			<dd>Physical line width used for rendering and spacing math. Pens can override it.</dd>
 			<dt>ink gamma</dt>
 			<dd>Perceptual weight on ink intensity before it becomes line spacing.</dd>
 			<dt>ink boost</dt>
@@ -468,30 +478,30 @@
 		</dl>
 	</section>
 
-	<section id="layers">
-		<h2>layers, one per pen</h2>
+	<section id="pens">
+		<h2>pens</h2>
 		<dl>
-			<dt>layer basics</dt>
+			<dt>pen basics</dt>
 			<dd>
-				Each layer is one pen: pick its color, name it, toggle it, reorder with ▲▼ (layers draw top
-				to bottom). The name becomes the layer label in the exported SVG.
+				Each card is one pen: pick its color, name it, toggle it, reorder with ▲▼ (pens draw top to
+				bottom). The name becomes the layer label in the exported SVG.
 			</dd>
 			<dt>channel</dt>
 			<dd>
-				Which part of the image drives the layer's ink: cyan / magenta / yellow (the print
-				channels), key / darkness, red / green / blue, or (inverted) luminance. "Match pen color"
-				instead derives the channel from the layer's pen color.
+				Which part of the image drives the pen's ink: cyan / magenta / yellow (the print channels),
+				key / darkness, red / green / blue, or (inverted) luminance. "Match pen color" instead
+				derives the channel from the pen's color.
 			</dd>
 			<dt>angle min / max</dt>
 			<dd>
 				Hatch direction range. Every region picks its own angle within it, based on the region's
-				shape, so one layer never looks mechanical.
+				shape, so one pen never looks mechanical.
 			</dd>
 			<dt>overrides</dt>
 			<dd>
 				Pen width, the threshold band (low / high), spacing, ink gamma and ink boost can be set per
-				layer. Empty fields inherit the global lines values (shown as grey italics); "clear
-				overrides" resets them all.
+				pen. Empty fields inherit the global lines values (shown as grey italics); "clear overrides"
+				resets them all.
 			</dd>
 		</dl>
 	</section>
@@ -525,7 +535,7 @@
 			<dt>↓ SVG</dt>
 			<dd>
 				A plottable SVG with one layer group per pen, ready for plotter software. With several
-				pictures, layers that share an ink and a pen width go into one group, whichever picture they
+				pictures, pens that share an ink and a pen width go into one group, whichever picture they
 				come from, so the plotter needs one pen change per pen. The settings of every picture are
 				stored in the file.
 			</dd>
@@ -671,7 +681,7 @@
 			</dd>
 			<dt>real ink colors</dt>
 			<dd>
-				The palettes behind the layers dice come from real fountain-pen inks, so a roll always lands
+				The palettes behind the pens dice come from real fountain-pen inks, so a roll always lands
 				on colors you can plot with. They follow the ranges from
 				<a href="https://www.de-atramentis.com/en/Artist-ink-/" target="_blank" rel="noopener"
 					>De Atramentis</a
