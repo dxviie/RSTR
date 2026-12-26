@@ -596,11 +596,11 @@
 
 	// A plot can hold several pictures. They share one page, each at its own
 	// size, spot and angle, each with its own crop, cut-out and look. The
-	// strip at the top of the left pane picks the one the panes work on.
+	// layers list at the top of the left pane picks the one the panes work on.
 
 	let addInput: HTMLInputElement | undefined = $state();
 	const KNOCK_OUT_TIP =
-		'where this picture lies over the ones before it, their lines are left out, as if it were a paper cut-out. A cut-out or see-through image only hides where it is. Off: the lines of both are drawn, one over the other.';
+		'covers the lines of the pictures under it, like a sheet of paper. Off: lines over lines';
 
 	/**
 	 * Several pictures need a page to sit on. When none is on, pick the
@@ -1305,7 +1305,7 @@
 	const backgroundPart = $derived(pic.cutout.invert ? null : partnerOf(pic));
 	const subjectOfPart = $derived(pic.cutout.invert ? partnerOf(pic) : null);
 	const CUTOUT_BACKGROUND_TIP =
-		'what happens to the part that was cut away. Blank paper draws nothing there. Its own style keeps the background as a second picture under the subject, with settings of its own: other pens, other lines, or the same ones at another angle.';
+		'blank paper draws nothing there. Its own style keeps the background as a second picture under the subject, with its own pens and lines';
 
 	const setBackgroundStyle = (own: boolean) => {
 		if (own) addBackgroundPart(pic);
@@ -1353,14 +1353,12 @@
 				: 0
 	);
 	const CUTOUT_TIP = $derived(
-		`draw only the subject: a model that runs in your browser finds it and the background stays bare paper. Your image never leaves this device.${
-			cutoutJob.cached === false
-				? ` The model (${CUTOUT_DOWNLOAD_LABEL}) is fetched on first use and kept on this device.`
-				: ''
+		`draw only the subject and leave the rest bare. Runs in your browser: the image stays on this device.${
+			cutoutJob.cached === false ? ` First use downloads the model (${CUTOUT_DOWNLOAD_LABEL}).` : ''
 		}`
 	);
 	const CUTOUT_EDGE_TIP =
-		'where the cut runs through the soft edge of the subject: lower keeps more of the fringe (hair, fur, shadows), higher cuts closer in';
+		'where the cut runs through the soft edge: lower keeps more fringe (hair, fur), higher cuts closer';
 
 	/** live view of the reframed source on the stage while a gesture runs */
 	const drawCropPreview = (withGrid: boolean) => {
@@ -2288,11 +2286,11 @@
 	});
 
 	const INSPECT_TIP =
-		'zoom into the artwork: scroll to zoom · drag to move around · double-click to zoom in or back out. On touch, pinch with two fingers. Nothing re-renders.';
+		'zoom into the artwork: scroll to zoom · drag to move around · double-click to zoom in or back out. On touch, pinch with two fingers.';
 	const CROP_TIP =
 		'reframe the input: drag to move · scroll to zoom · ⌥ scroll to rotate · double-click for the full image. On touch, drag/pinch/twist with two fingers.';
 	const PLACE_TIP =
-		'place the picture on the page: drag to move · scroll or pull a corner to size · ⌥ scroll or pull the top handle to turn · arrow keys nudge · double-click to crop inside it. On touch, drag/pinch/twist with two fingers.';
+		'place the picture: drag to move · scroll or pull a corner to size · ⌥ scroll or the top handle to turn · arrow keys nudge · double-click to crop. On touch, drag/pinch/twist with two fingers.';
 	// no hint while zoomed in: it would pop up right over the spot being looked at
 	const stageTip = $derived(
 		stageMode === 'reposition'
@@ -2312,7 +2310,7 @@
 			? 'reposition: move, size and turn the picture on its page'
 			: MODE_TIPS[mode];
 	const CROP_INSIDE_TIP =
-		'crop inside the picture: the gestures now move, zoom and rotate the image within its frame (Esc or this button to go back to placing it)';
+		'crop inside the picture: move, zoom and rotate the image within its frame. Esc goes back';
 
 	//***************************************************************
 	// 													ZOOMED LINES
@@ -3679,7 +3677,7 @@
 		'segmentation strategy — watershed follows tonal basins, posterize bands intensities, k-means clusters them, SLIC carves compact superpixels';
 
 	const PEN_SETS_TIP =
-		'take inks, channels and pen width from a built-in preset: the pen sets that physically exist, so the result can actually be plotted. The pen width goes on the pens, unless pen width is locked under lines';
+		'take inks, channels and pen width from a built-in preset, so the result can be plotted with real pens. The width goes on the pens, unless pen width is locked under lines';
 
 	// stroke icons of the section tools, on a 16 × 16 grid
 	const ICON_UNDO = ['M5.6 3.4 2.6 6.4l3 3', 'M2.9 6.4h6.3a3.6 3.6 0 0 1 0 7.2H7'];
@@ -3694,8 +3692,7 @@
 		'M7.4 11a1.9 1.9 0 1 1-3.8 0 1.9 1.9 0 0 1 3.8 0Z'
 	];
 
-	const HAND_DRAWN_TIP =
-		'swap the perfectly straight hatch lines for organic, hand-drawn-looking ones — off keeps the classic ruler-straight output untouched';
+	const HAND_DRAWN_TIP = 'wobbly, hand-drawn-looking lines instead of ruler-straight ones';
 
 	// only shown while hand-drawn is on
 	const HAND_DRAWN_SLIDERS: SliderDef[] = [
@@ -4115,13 +4112,13 @@
 					<div class="cutout picture-only">
 						<p class="cutout-note">
 							{#if subjectOfPart}
-								this is the background of picture {pictures.indexOf(subjectOfPart) + 1}: what its
-								cut-out leaves. The two share crop, edge and place.
+								the background of picture {pictures.indexOf(subjectOfPart) + 1}. Shares its crop,
+								edge and place.
 								<button class="link-btn" onclick={() => selectPicture(subjectOfPart.id)}>
 									go to the subject
 								</button>
 							{:else}
-								this is a background on its own: an image with its subject cut away.
+								a background on its own: the subject is cut away.
 							{/if}
 						</p>
 					</div>
@@ -4168,9 +4165,7 @@
 						{:else if cutoutJob.phase === 'error'}
 							<p class="cutout-note cutout-error" role="alert">{cutoutJob.error}</p>
 						{:else if pic.cutout.on && cutoutJob.unsure}
-							<p class="cutout-note">
-								the model found no clear subject in this image, so the cut may be patchy.
-							</p>
+							<p class="cutout-note">no clear subject found, so the cut may be patchy.</p>
 						{/if}
 						{#if pic.cutout.on}
 							<label class="slider-row" title={CUTOUT_EDGE_TIP}>
@@ -4677,7 +4672,7 @@
 				<button
 					class="view-reset"
 					onclick={fitInspect}
-					title="zoomed in ({inspectBadge}): click to see the whole sheet again (double-clicking the render does the same)"
+					title="zoomed in ({inspectBadge}): click, or double-click the render, for the whole sheet"
 				>
 					⛶ fit <span class="view-badge">{inspectBadge}</span>
 				</button>
@@ -4685,7 +4680,7 @@
 				<button
 					class="view-reset"
 					onclick={resetView}
-					title="this picture is {placementBadge} on the page: click to fit it to the page again, whole and centered"
+					title="{placementBadge} on the page: click to fit it whole and centered"
 				>
 					⛶ fit page <span class="view-badge">{placementBadge}</span>
 				</button>
@@ -4693,7 +4688,7 @@
 				<button
 					class="view-reset"
 					onclick={resetView}
-					title="the input is reframed ({viewBadge}): click to go back to the full image (double-clicking the render does the same)"
+					title="reframed ({viewBadge}): click, or double-click the render, for the full image"
 				>
 					⛶ full image <span class="view-badge">{viewBadge}</span>
 				</button>
@@ -5043,8 +5038,8 @@
 				<div
 					class="fit-title"
 					title={pageRequired
-						? 'the page these pictures are placed on. Several pictures need one, so it can change but not go'
-						: 'compose onto a fixed page instead: the render takes the shape of the page, the picture is placed on it (reposition moves, sizes and turns it), and the margin below is masked — click the active size again (or pick nothing in the list) to turn it off'}
+						? 'the page the pictures are placed on. Several pictures always need one'
+						: 'compose on a fixed page: the picture is placed on it (reposition moves, sizes and turns it) and the margin is masked. Click the active size again to turn it off'}
 				>
 					output format
 				</div>
@@ -5115,7 +5110,7 @@
 				{#if resolvedFormat}
 					<label
 						class="slider-row"
-						title="masked margin — a band this wide around the page edge is kept clear of ink, whatever the composition puts there"
+						title="masked margin: a band this wide along the page edge stays clear of ink"
 					>
 						<span>margin (mm)</span>
 						<input

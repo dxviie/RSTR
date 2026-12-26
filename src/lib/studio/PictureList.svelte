@@ -144,9 +144,7 @@
 				aria-label={nested
 					? `picture ${index + 1}, the background of the picture above`
 					: `picture ${index + 1}: ${name}`}
-				title={nested
-					? 'the background of the picture above: click to edit its look'
-					: `${name}: click to edit its settings`}
+				title={nested ? 'the background of the picture above' : name}
 				onclick={() => onselect(picture.id)}
 			>
 				<span class="row-thumb">
@@ -160,7 +158,7 @@
 				{/if}
 				<span class="row-name">{name}</span>
 				{#if picture.cutout.invert && !nested}
-					<span class="row-tag" title="a background: an image with its subject cut away">bg</span>
+					<span class="row-tag" title="a background: the subject is cut away">bg</span>
 				{/if}
 			</button>
 			{#if several}
@@ -170,14 +168,14 @@
 						onclick={() => onmove(picture.id, 1)}
 						disabled={locked || row.above === 0}
 						aria-label="move this picture one step up in the stack"
-						title="move up: the top layer lies on top">▲</button
+						title="move up">▲</button
 					>
 					<button
 						class="row-btn"
 						onclick={() => onmove(picture.id, -1)}
 						disabled={locked || row.below === 0}
 						aria-label="move this picture one step down in the stack"
-						title="move down: lower layers are drawn first, underneath">▼</button
+						title="move down">▼</button
 					>
 				{/if}
 				<button
@@ -190,10 +188,10 @@
 							? 'remove this background: back to blank paper'
 							: 'remove this picture'}
 					title={armedId === picture.id
-						? 'click again to remove it and its settings from the plot'
+						? 'click again to remove'
 						: nested
-							? 'remove this background: its subject goes back on blank paper'
-							: 'remove this picture from the plot'}
+							? 'remove this background'
+							: 'remove this picture'}
 				>
 					{armedId === picture.id ? 'remove?' : '✕'}
 				</button>
@@ -204,7 +202,7 @@
 				<button
 					class="act"
 					onclick={onreplace}
-					title="pick another image or video for this picture from your device. It never leaves the browser: ordering a plot sends only the drawn lines, never the image"
+					title="load another image or video. It never leaves your device"
 				>
 					⇄ replace
 				</button>
@@ -212,9 +210,7 @@
 					class="act"
 					onclick={() => onduplicate(picture.id)}
 					disabled={locked}
-					title={locked
-						? lockedTip
-						: 'copy this picture: same image, same settings, placed next to it on a page'}
+					title={locked ? lockedTip : 'copy this picture with its settings'}
 				>
 					⧉ copy
 				</button>
@@ -250,8 +246,8 @@
 		title={locked
 			? lockedTip
 			: several
-				? 'add another picture to this plot. You can also drop one on the render'
-				: 'add a second picture to this plot. Dropping an image on the render replaces the one there'}
+				? 'add a picture, or drop one on the render'
+				: 'add a second picture'}
 	>
 		+ add picture
 	</button>
