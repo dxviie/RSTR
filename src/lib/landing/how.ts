@@ -75,7 +75,7 @@ export const HOW_PLOT = {
 export const HOW_STUDIO = {
 	src: '/how/studio-720w.webp',
 	srcset: '/how/studio-720w.webp 720w, /how/studio-1440w.webp 1440w',
-	alt: 'the RSTR studio: image and line settings on the left, the hatched Milkmaid in the middle, the pen, export buttons and the stats on the right: 278 regions, 3,831 lines, about 1h 37m of plotting',
+	alt: 'the RSTR studio: the picture with its image and line settings on the left, the hatched Milkmaid in the middle, the pen, export buttons and the stats on the right: 278 regions, 3,831 lines, about 1h 37m of plotting',
 	width: 1440,
 	height: 900
 };

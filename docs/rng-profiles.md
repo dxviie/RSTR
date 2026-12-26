@@ -48,8 +48,9 @@ reset, and each dice calls one roll:
   name; pen width starts locked. A locked row keeps its value but **still
   takes its draw**, so on a seeded source a lock never shifts what the other
   rows land on. The two ranges lock as one row each.
-- **Layers options** (`LayerRollOptions`). The layers dice can leave inks,
-  channels, angles, overrides or the layer count alone. A part that is off
+- **Layers options** (`LayerRollOptions`). The pens dice (the studio calls
+  the layers section _pens_) can leave inks, channels, angles, overrides or
+  the pen count alone. A part that is off
   draws nothing. A layer that stays keeps its id, its enabled flag and every
   part that is off; when the count grows with inks or channels off, only the
   added layers get an ink and a channel, picked around the ones in use.
@@ -110,8 +111,8 @@ With **stick to built-in presets** on, the ink + pen-width combination comes
 verbatim from a random built-in preset (the physical pen sets that exist)
 and only the plot-safe parameters and angles roll. The colour knobs are not
 consulted on that path — the preset _is_ the palette. In a whole-look roll
-the preset's pen width lands on the global lines setting; the layers dice's
-pen-set option puts it on the layers instead, because that dice has no
+the preset's pen width lands on the global lines setting; the pens dice's
+pen-set option puts it on the pens instead, because that dice has no
 business in the lines section.
 
 ## The RngProfile schema
@@ -230,7 +231,7 @@ A dev-only surface on `/studio` — end users never see it.
   and layers in one go, with its own _stick to built-in presets_ toggle.
   This is the only place a whole look is still rolled. Next to it, one
   button per section fires the studio's own dice (the open panel covers the
-  left pane); those honour the locked rows and the layers dice options.
+  left pane); those honour the locked rows and the pens dice options.
   Below, the **roll log**: the last 30 rolls, section dice included, each
   with the full settings after the roll and what was rolled. Expand one for
   the exact parameter values and layer chips, `↩ apply` to bring it back.

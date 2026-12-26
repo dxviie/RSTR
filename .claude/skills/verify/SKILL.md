@@ -33,18 +33,27 @@ const context = await browser.newContext({ acceptDownloads: true });
 ## Studio gotchas
 
 - A fresh session (empty localStorage) loads a **random** sample image and a
-  random built-in preset — some presets have a single layer. Pick a preset
+  random built-in preset — some presets have a single pen. Pick a preset
   deterministically via the select under the "presets" group title
   (`page.selectOption('select:below(:text("presets"))', 'CMY classic')`).
 - Each section title holds its tools as icon buttons, found by `aria-label`
-  inside `.group-tools`: `roll the … settings` / `roll the layers`,
+  inside `.group-tools`: `roll the … settings` / `roll the pens`,
   `reset the …`, `undo the last roll or reset of the …`, and
-  `layers dice options` (opens `.dice-config`). Undo and reset only exist
+  `pens dice options` (opens `.dice-config`). Undo and reset only exist
   while they apply. A lockable row's name is a `button.row-label`
   (`aria-label="lock <name>"`, `aria-pressed`); the slider inputs carry the
   row name as `aria-label`. A dice roll persists the settings like an edit.
   The open rng debug panel covers the left pane: use its own section
   buttons (`.roll-sections`) while it is open.
+- The left pane starts with the layers list (`.pic-list`): one
+  `.pic-row[data-n]` per picture, top of the stack first, where `data-n` is
+  the picture's number (1 is the bottom). `.row-select` picks a picture. The
+  selected row holds `replace` and `copy` (`.act`) and, with several
+  pictures, the `hides what lies under it` box. `.row-btn` are ▲ ▼ ✕, there
+  only with several pictures, and ✕ takes two clicks. `.add-picture` opens
+  the hidden `.picture-only input[type=file]`; replace opens
+  `input[accept="image/*,video/*"]`. A background part is a `.pic-row.nested`
+  under its subject. The eye in the adjust title is `.tool-btn.hold`.
 - The export buttons (`↓ SVG`, `↓ PNG`) are disabled while
   segmentation/hatching runs; wait for the PNG button to become enabled
   before and after every settings change.

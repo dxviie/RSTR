@@ -63,7 +63,13 @@
 		look: 'whole look',
 		segmentation: 'segmentation dice',
 		lines: 'lines dice',
-		layers: 'layers dice'
+		layers: 'pens dice'
+	};
+	// what the studio calls each section in its pane
+	const SECTION_NAMES: Record<RolledSection, string> = {
+		segmentation: 'segmentation',
+		lines: 'lines',
+		layers: 'pens'
 	};
 	const rollMeta = (entry: RollLogEntry) =>
 		`${SCOPE_LABELS[entry.scope]} · ${entry.profileName} · ${entry.sourceLabel}${
@@ -390,7 +396,7 @@
 			<button
 				class="roll-btn"
 				onclick={() => onroll(stickToPresets)}
-				title="roll segmentation, lines and layers in one go with the active profile and source"
+				title="roll segmentation, lines and pens in one go with the active profile and source"
 			>
 				🎲 roll the whole look &amp; apply
 			</button>
@@ -406,9 +412,9 @@
 				{#each ROLLED_SECTIONS as section (section)}
 					<button
 						onclick={() => onrollsection(section)}
-						title={`the studio's ${section} dice: it honours the locked rows and the layers dice options`}
+						title={`the studio's ${SECTION_NAMES[section]} dice: it honours the locked rows and the pens dice options`}
 					>
-						{section}
+						{SECTION_NAMES[section]}
 					</button>
 				{/each}
 			</div>
@@ -488,7 +494,7 @@
 				{locked}
 				onchange={setWeight('algorithmWeights')}
 			/>
-			<div class="g-title">layer channels</div>
+			<div class="g-title">pen channels</div>
 			<WeightsEditor
 				entries={profile.channelWeights}
 				labelOf={(value) => CHANNEL_LABELS[value as LayerChannel] ?? value}
@@ -510,7 +516,7 @@
 					disabled={locked}
 					value={profile.colors.accentRate}
 					oninput={setAccentRate}
-					title="chance a roll reserves one layer for a vibrant accent-shelf ink"
+					title="chance a roll reserves one pen for a vibrant accent-shelf ink"
 				/>
 				<input
 					type="number"
@@ -520,7 +526,7 @@
 					disabled={locked}
 					value={profile.colors.accentRate}
 					oninput={setAccentRate}
-					title="chance a roll reserves one layer for a vibrant accent-shelf ink"
+					title="chance a roll reserves one pen for a vibrant accent-shelf ink"
 				/>
 			</div>
 			<div class="hint">
@@ -541,7 +547,7 @@
 			<div class="s-title">layer overrides — {profile.name}</div>
 			<div class="hint">
 				chance that a rolled layer gets its own value for a field instead of inheriting the global —
-				values sample the same curves as the globals; shipped: 0 (layers always inherit). only free
+				values sample the same curves as the globals; shipped: 0 (pens always inherit). only free
 				rolls — “stick to built-in presets” never rolls overrides
 			</div>
 			{#each LAYER_OVERRIDE_KEYS as key (key)}
@@ -555,7 +561,7 @@
 						disabled={locked}
 						value={profile.layerOverrideChances[key]}
 						oninput={setOverrideChance(key)}
-						title={`chance a layer rolls its own ${LAYER_OVERRIDE_LABELS[key]}`}
+						title={`chance a pen rolls its own ${LAYER_OVERRIDE_LABELS[key]}`}
 					/>
 					<input
 						type="number"
@@ -565,7 +571,7 @@
 						disabled={locked}
 						value={profile.layerOverrideChances[key]}
 						oninput={setOverrideChance(key)}
-						title={`chance a layer rolls its own ${LAYER_OVERRIDE_LABELS[key]}`}
+						title={`chance a pen rolls its own ${LAYER_OVERRIDE_LABELS[key]}`}
 					/>
 				</div>
 			{/each}

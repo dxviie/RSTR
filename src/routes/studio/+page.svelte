@@ -106,7 +106,7 @@
 	import { cutoutSizeLabel } from '$lib/rstr2/cutout/assets';
 	import { Picture, plainCopy } from '$lib/studio/picture.svelte';
 	import PicturePipeline from '$lib/studio/PicturePipeline.svelte';
-	import PictureStrip from '$lib/studio/PictureStrip.svelte';
+	import PictureList from '$lib/studio/PictureList.svelte';
 	import {
 		buildDesignSvg,
 		buildSvgDocument,
@@ -307,18 +307,24 @@
 		adjustTimer = setTimeout(() => (adjustActive = false), 900);
 	};
 
-	// Holding the input thumb shows the same adjusted-source view for as long
-	// as the press lasts.
+	// Holding the eye in the adjust title shows the same adjusted-source view
+	// for as long as the press lasts.
 	let previewHeld = $state(false);
 	const showAdjustPreview = $derived(adjustActive || previewHeld);
 
 	const holdPreview = (event: PointerEvent) => {
 		if (!previewBase) return;
-		// capture so the release fires even when the pointer leaves the thumb
+		// capture so the release fires even when the pointer leaves the button
 		(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
 		previewHeld = true;
 	};
 	const releasePreview = () => (previewHeld = false);
+	// the same from the keyboard: held while space or enter is down
+	const holdPreviewKey = (event: KeyboardEvent) => {
+		if (!previewBase || (event.key !== ' ' && event.key !== 'Enter')) return;
+		event.preventDefault();
+		previewHeld = true;
+	};
 
 	// Output format: an optional fixed page the render composes into, driven
 	// by the A6..A3 toggles and the more-formats picker. At most one is
@@ -590,11 +596,11 @@
 
 	// A plot can hold several pictures. They share one page, each at its own
 	// size, spot and angle, each with its own crop, cut-out and look. The
-	// strip at the top of the left pane picks the one the panes work on.
+	// layers list at the top of the left pane picks the one the panes work on.
 
 	let addInput: HTMLInputElement | undefined = $state();
 	const KNOCK_OUT_TIP =
-		'where this picture lies over the ones before it, their lines are left out, as if it were a paper cut-out. A cut-out or see-through image only hides where it is. Off: the lines of both are drawn, one over the other.';
+		'covers the lines of the pictures under it, like a sheet of paper. Off: lines over lines';
 
 	/**
 	 * Several pictures need a page to sit on. When none is on, pick the
@@ -694,7 +700,10 @@
 		// its image loads like any other, but what it came with stays
 		copy.keepStateOnLoad = true;
 		copy.inputImage = source.inputImage;
-		pictures.splice(pictures.indexOf(source) + 1, 0, copy);
+		// right above its source; a background part keeps its place directly
+		// under its subject, so its copy goes above the two
+		const below = source.cutout.invert ? (partnerOf(source) ?? source) : source;
+		pictures.splice(pictures.indexOf(below) + 1, 0, copy);
 		showAdded(copy);
 	};
 
@@ -718,13 +727,24 @@
 		}
 	};
 
-	/** one step up or down in the stack: later pictures are drawn on top */
+	/** one step up or down in the stack: later pictures are drawn on top.
+	 *  A background part is not moved on its own: it rides right under its subject. */
 	const movePicture = (id: string, delta: number) => {
-		const index = pictures.findIndex((picture) => picture.id === id);
-		const target = index + delta;
-		if (index < 0 || target < 0 || target >= pictures.length) return;
-		const [picture] = pictures.splice(index, 1);
-		pictures.splice(target, 0, picture);
+		const picked = pictures.find((picture) => picture.id === id);
+		if (!picked) return;
+		const lead = picked.cutout.invert ? (partnerOf(picked) ?? picked) : picked;
+		const units: Picture[][] = [];
+		for (const picture of pictures) {
+			const partner = partnerOf(picture);
+			if (partner && picture.cutout.invert) continue;
+			units.push(partner ? [partner, picture] : [picture]);
+		}
+		const at = units.findIndex((unit) => unit.includes(lead));
+		const target = at + delta;
+		if (at < 0 || target < 0 || target >= units.length) return;
+		const [unit] = units.splice(at, 1);
+		units.splice(target, 0, unit);
+		pictures.splice(0, pictures.length, ...units.flat());
 	};
 
 	// The output width and the page margin are about the sheet, not about one
@@ -1285,7 +1305,7 @@
 	const backgroundPart = $derived(pic.cutout.invert ? null : partnerOf(pic));
 	const subjectOfPart = $derived(pic.cutout.invert ? partnerOf(pic) : null);
 	const CUTOUT_BACKGROUND_TIP =
-		'what happens to the part that was cut away. Blank paper draws nothing there. Its own style keeps the background as a second picture under the subject, with settings of its own: other pens, other lines, or the same ones at another angle.';
+		'blank paper draws nothing there. Its own style keeps the background as a second picture under the subject, with its own pens and lines';
 
 	const setBackgroundStyle = (own: boolean) => {
 		if (own) addBackgroundPart(pic);
@@ -1333,14 +1353,12 @@
 				: 0
 	);
 	const CUTOUT_TIP = $derived(
-		`draw only the subject: a model that runs in your browser finds it and the background stays bare paper. Your image never leaves this device.${
-			cutoutJob.cached === false
-				? ` The model (${CUTOUT_DOWNLOAD_LABEL}) is fetched on first use and kept on this device.`
-				: ''
+		`draw only the subject and leave the rest bare. Runs in your browser: the image stays on this device.${
+			cutoutJob.cached === false ? ` First use downloads the model (${CUTOUT_DOWNLOAD_LABEL}).` : ''
 		}`
 	);
 	const CUTOUT_EDGE_TIP =
-		'where the cut runs through the soft edge of the subject: lower keeps more of the fringe (hair, fur, shadows), higher cuts closer in';
+		'where the cut runs through the soft edge: lower keeps more fringe (hair, fur), higher cuts closer';
 
 	/** live view of the reframed source on the stage while a gesture runs */
 	const drawCropPreview = (withGrid: boolean) => {
@@ -2268,11 +2286,11 @@
 	});
 
 	const INSPECT_TIP =
-		'zoom into the artwork: scroll to zoom · drag to move around · double-click to zoom in or back out. On touch, pinch with two fingers. Nothing re-renders.';
+		'zoom into the artwork: scroll to zoom · drag to move around · double-click to zoom in or back out. On touch, pinch with two fingers.';
 	const CROP_TIP =
 		'reframe the input: drag to move · scroll to zoom · ⌥ scroll to rotate · double-click for the full image. On touch, drag/pinch/twist with two fingers.';
 	const PLACE_TIP =
-		'place the picture on the page: drag to move · scroll or pull a corner to size · ⌥ scroll or pull the top handle to turn · arrow keys nudge · double-click to crop inside it. On touch, drag/pinch/twist with two fingers.';
+		'place the picture: drag to move · scroll or pull a corner to size · ⌥ scroll or the top handle to turn · arrow keys nudge · double-click to crop. On touch, drag/pinch/twist with two fingers.';
 	// no hint while zoomed in: it would pop up right over the spot being looked at
 	const stageTip = $derived(
 		stageMode === 'reposition'
@@ -2292,7 +2310,7 @@
 			? 'reposition: move, size and turn the picture on its page'
 			: MODE_TIPS[mode];
 	const CROP_INSIDE_TIP =
-		'crop inside the picture: the gestures now move, zoom and rotate the image within its frame (Esc or this button to go back to placing it)';
+		'crop inside the picture: move, zoom and rotate the image within its frame. Esc goes back';
 
 	//***************************************************************
 	// 													ZOOMED LINES
@@ -2502,7 +2520,7 @@
 	});
 
 	// 1b. adjust preview: draw the adjusted source while sliders are active
-	// or the input thumb is held down
+	// or the eye in the adjust title is held down
 	$effect(() => {
 		const adjustments = {
 			brightness: params.brightness,
@@ -2830,7 +2848,7 @@
 			? `${tip} · locked: the dice and reset leave this alone. Click the name to unlock`
 			: `${tip} · click the name to lock: the dice and reset then leave this alone`;
 
-	// what the layers dice rolls; set in the little panel under its title
+	// what the pens dice rolls; set in the little panel under its title
 	const layersDice: LayersDiceConfig = $state(
 		parseLayersDiceConfig(
 			typeof localStorage === 'undefined' ? null : localStorage.getItem(LAYERS_DICE_STORAGE_KEY)
@@ -2842,14 +2860,14 @@
 		localStorage.setItem(LAYERS_DICE_STORAGE_KEY, JSON.stringify(layersDice));
 	};
 	const LAYER_PART_LABELS: Record<LayerDicePart, { label: string; tip: string }> = {
-		inks: { label: 'inks', tip: 'the pens: a new ink colour for every layer' },
-		channels: { label: 'channels', tip: 'which image channel each layer reads' },
-		angles: { label: 'angles', tip: 'the hatch angle range of every layer' },
+		inks: { label: 'inks', tip: 'a new ink colour for every pen' },
+		channels: { label: 'channels', tip: 'which image channel each pen reads' },
+		angles: { label: 'angles', tip: 'the hatch angle range of every pen' },
 		overrides: {
 			label: 'line overrides',
-			tip: 'per-layer pen width, spacing, threshold, gamma and boost. Rows locked under lines stay as they are'
+			tip: "each pen's own width, spacing, threshold, gamma and boost. Rows locked under lines stay as they are"
 		},
-		count: { label: 'layer count', tip: 'how many layers there are' }
+		count: { label: 'pen count', tip: 'how many pens there are' }
 	};
 	// a pen set is a whole built-in stack, so only its angles are left to choose
 	const layerPartApplies = (part: LayerDicePart) => !layersDice.penSets || part === 'angles';
@@ -2953,13 +2971,13 @@
 
 	const layersDiceTitle = $derived.by(() => {
 		if (layersDice.penSets) {
-			return `roll the layers: a built-in pen set${layersDice.angles ? ' with new angles' : ''}`;
+			return `roll the pens: a built-in pen set${layersDice.angles ? ' with new angles' : ''}`;
 		}
 		const parts = LAYER_DICE_PARTS.filter((part) => layersDice[part]).map(
 			(part) => LAYER_PART_LABELS[part].label
 		);
 		return parts.length > 0
-			? `roll the layers: ${parts.join(', ')}`
+			? `roll the pens: ${parts.join(', ')}`
 			: 'nothing to roll: pick what the dice may change with the button next to it';
 	});
 
@@ -2973,7 +2991,7 @@
 			name: 'lines',
 			dice: 'roll the line settings. Locked rows stay as they are; hand-drawn has its own dice'
 		},
-		layers: { name: 'layers', dice: '' }
+		layers: { name: 'pens', dice: '' }
 	};
 
 	const applySelectedPreset = () => {
@@ -3635,7 +3653,7 @@
 			min: 0.05,
 			max: 5,
 			step: 0.05,
-			tip: 'physical line width — layers can override'
+			tip: 'physical line width — pens can override'
 		},
 		{
 			id: 'hatchGamma',
@@ -3659,19 +3677,22 @@
 		'segmentation strategy — watershed follows tonal basins, posterize bands intensities, k-means clusters them, SLIC carves compact superpixels';
 
 	const PEN_SETS_TIP =
-		'take inks, channels and pen width from a built-in preset: the pen sets that physically exist, so the result can actually be plotted. The pen width goes on the layers, unless pen width is locked under lines';
+		'take inks, channels and pen width from a built-in preset, so the result can be plotted with real pens. The width goes on the pens, unless pen width is locked under lines';
 
 	// stroke icons of the section tools, on a 16 × 16 grid
 	const ICON_UNDO = ['M5.6 3.4 2.6 6.4l3 3', 'M2.9 6.4h6.3a3.6 3.6 0 0 1 0 7.2H7'];
 	const ICON_RESET = ['M3 8a5 5 0 1 0 1.6-3.7', 'M3 2.4v2.6h2.6'];
+	const ICON_EYE = [
+		'M1.5 8s2.4-4.2 6.5-4.2S14.5 8 14.5 8s-2.4 4.2-6.5 4.2S1.5 8 1.5 8Z',
+		'M9.9 8a1.9 1.9 0 1 1-3.8 0 1.9 1.9 0 0 1 3.8 0Z'
+	];
 	const ICON_TUNE = [
 		'M2 5h6.4M12.6 5H14M2 11h1.4M7.6 11H14',
 		'M12.4 5a1.9 1.9 0 1 1-3.8 0 1.9 1.9 0 0 1 3.8 0Z',
 		'M7.4 11a1.9 1.9 0 1 1-3.8 0 1.9 1.9 0 0 1 3.8 0Z'
 	];
 
-	const HAND_DRAWN_TIP =
-		'swap the perfectly straight hatch lines for organic, hand-drawn-looking ones — off keeps the classic ruler-straight output untouched';
+	const HAND_DRAWN_TIP = 'wobbly, hand-drawn-looking lines instead of ruler-straight ones';
 
 	// only shown while hand-drawn is on
 	const HAND_DRAWN_SLIDERS: SliderDef[] = [
@@ -3702,10 +3723,10 @@
 	];
 
 	const THRESHOLD_TIP =
-		'ink band that gets hatched — the low bound cuts faint regions (high-pass), the high bound cuts dense ones (low-pass); layers can override';
+		'ink band that gets hatched — the low bound cuts faint regions (high-pass), the high bound cuts dense ones (low-pass); pens can override';
 
 	const SPACING_TIP =
-		'nominal min/max line spacing — each region lands in this range based on its ink; layers can override';
+		'nominal min/max line spacing — each region lands in this range based on its ink; pens can override';
 
 	interface PlotterFieldDef {
 		id: keyof PlotterConfig;
@@ -3905,8 +3926,8 @@
 				class:open={layersDiceOpen}
 				onclick={() => (layersDiceOpen = !layersDiceOpen)}
 				aria-expanded={layersDiceOpen}
-				title="choose what the layers dice may change"
-				aria-label="layers dice options"
+				title="choose what the pens dice may change"
+				aria-label="pens dice options"
 			>
 				{@render strokeIcon(ICON_TUNE)}
 			</button>
@@ -3914,11 +3935,28 @@
 				class="tool-btn dice"
 				onclick={() => rollSection('layers')}
 				title={layersDiceTitle + profileNote}
-				aria-label="roll the layers"
+				aria-label="roll the pens"
 			>
 				{@render diceIcon()}
 			</button>
-		{:else if section !== 'image'}
+		{:else if section === 'image'}
+			<button
+				class="tool-btn hold"
+				class:open={previewHeld}
+				disabled={!previewBase}
+				onpointerdown={holdPreview}
+				onpointerup={releasePreview}
+				onpointercancel={releasePreview}
+				onkeydown={holdPreviewKey}
+				onkeyup={releasePreview}
+				onblur={releasePreview}
+				oncontextmenu={(event) => event.preventDefault()}
+				title="hold to see the input with the image adjustments applied"
+				aria-label="hold to see the input with the image adjustments applied"
+			>
+				{@render strokeIcon(ICON_EYE)}
+			</button>
+		{:else}
 			<button
 				class="tool-btn dice"
 				onclick={() => rollSection(section)}
@@ -4005,27 +4043,30 @@
 			<section class="panel-group picture-only">
 				<div class="group-head">
 					<div class="group-title">
-						pictures <span class="group-sub">· in this plot</span>
+						layers
+						<span class="group-sub">{pictures.length > 1 ? '· top first' : '· in this plot'}</span>
 					</div>
 				</div>
-				<PictureStrip
+				<PictureList
 					{pictures}
 					{selectedId}
 					locked={videoSrc !== '' || !srcWidth}
 					lockedTip={videoSrc
 						? 'a video has the plot to itself'
 						: 'once the first picture is there'}
+					{videoName}
+					knockOutTip={KNOCK_OUT_TIP}
 					onselect={selectPicture}
 					onadd={() => addInput?.click()}
+					onreplace={() => fileInput?.click()}
 					onduplicate={duplicatePicture}
 					onremove={removePicture}
 					onmove={movePicture}
 				/>
-				{#if pictures.length > 1}
-					<label class="check-row" title={KNOCK_OUT_TIP}>
-						<input type="checkbox" bind:checked={pic.knockOut} />
-						<span>hides what lies under it</span>
-					</label>
+				{#if inputError && !videoSrc}
+					<div class="video-name input-error-note" title={inputError.detail}>
+						{inputError.title}{inputError.convert ? ' — see the note in the render area' : ''}
+					</div>
 				{/if}
 				<input
 					bind:this={addInput}
@@ -4041,44 +4082,9 @@
 			</section>
 			<section class="panel-group">
 				<div class="group-head">
-					<div class="group-title">image {@render picChip()}</div>
+					<div class="group-title">adjust {@render picChip()}</div>
 					{@render sectionTools('image')}
 				</div>
-				<div class="image-picker">
-					<button
-						class="thumb current"
-						onclick={() => {
-							if (!previewBase) fileInput?.click();
-						}}
-						onpointerdown={holdPreview}
-						onpointerup={releasePreview}
-						onpointercancel={releasePreview}
-						oncontextmenu={(event) => event.preventDefault()}
-						title="hold to see the input with the image adjustments applied"
-					>
-						{#if inputImage}
-							<img src={inputImage} alt="current input" />
-						{:else if videoSrc}
-							<span class="thumb-video" title={videoName}>🎞</span>
-						{:else}
-							+
-						{/if}
-					</button>
-					<button
-						class="browse-btn"
-						onclick={() => fileInput?.click()}
-						title="pick an image or video from your device — it never leaves the browser (ordering a plot sends only the drawn lines, never the image)"
-					>
-						browse image / video<span class="browse-sub">or drop one on the render</span>
-					</button>
-				</div>
-				{#if videoSrc}
-					<div class="video-name" title={videoName}>{videoName}</div>
-				{:else if inputError}
-					<div class="video-name input-error-note" title={inputError.detail}>
-						{inputError.title}{inputError.convert ? ' — see the note in the render area' : ''}
-					</div>
-				{/if}
 				{#each ADJUST_SLIDERS as slider (slider.id)}
 					<label class="slider-row" title={slider.tip}>
 						<span>{slider.label}</span>
@@ -4106,13 +4112,13 @@
 					<div class="cutout picture-only">
 						<p class="cutout-note">
 							{#if subjectOfPart}
-								this is the background of picture {pictures.indexOf(subjectOfPart) + 1}: what its
-								cut-out leaves. The two share crop, edge and place.
+								the background of picture {pictures.indexOf(subjectOfPart) + 1}. Shares its crop,
+								edge and place.
 								<button class="link-btn" onclick={() => selectPicture(subjectOfPart.id)}>
 									go to the subject
 								</button>
 							{:else}
-								this is a background on its own: an image with its subject cut away.
+								a background on its own: the subject is cut away.
 							{/if}
 						</p>
 					</div>
@@ -4159,9 +4165,7 @@
 						{:else if cutoutJob.phase === 'error'}
 							<p class="cutout-note cutout-error" role="alert">{cutoutJob.error}</p>
 						{:else if pic.cutout.on && cutoutJob.unsure}
-							<p class="cutout-note">
-								the model found no clear subject in this image, so the cut may be patchy.
-							</p>
+							<p class="cutout-note">no clear subject found, so the cut may be patchy.</p>
 						{/if}
 						{#if pic.cutout.on}
 							<label class="slider-row" title={CUTOUT_EDGE_TIP}>
@@ -4668,7 +4672,7 @@
 				<button
 					class="view-reset"
 					onclick={fitInspect}
-					title="zoomed in ({inspectBadge}): click to see the whole sheet again (double-clicking the render does the same)"
+					title="zoomed in ({inspectBadge}): click, or double-click the render, for the whole sheet"
 				>
 					⛶ fit <span class="view-badge">{inspectBadge}</span>
 				</button>
@@ -4676,7 +4680,7 @@
 				<button
 					class="view-reset"
 					onclick={resetView}
-					title="this picture is {placementBadge} on the page: click to fit it to the page again, whole and centered"
+					title="{placementBadge} on the page: click to fit it whole and centered"
 				>
 					⛶ fit page <span class="view-badge">{placementBadge}</span>
 				</button>
@@ -4684,7 +4688,7 @@
 				<button
 					class="view-reset"
 					onclick={resetView}
-					title="the input is reframed ({viewBadge}): click to go back to the full image (double-clicking the render does the same)"
+					title="reframed ({viewBadge}): click, or double-click the render, for the full image"
 				>
 					⛶ full image <span class="view-badge">{viewBadge}</span>
 				</button>
@@ -4714,7 +4718,7 @@
 					<select
 						bind:value={selectedPreset}
 						onchange={applySelectedPreset}
-						title="apply a preset — replaces all settings and layers"
+						title="apply a preset — replaces all settings and pens"
 					>
 						<option value="" disabled>apply a preset…</option>
 						<optgroup label="built-in">
@@ -4750,17 +4754,17 @@
 						class="preset-save"
 						onclick={savePreset}
 						disabled={!presetName.trim()}
-						title="save the current settings and layers as a preset in this browser">+ save</button
+						title="save the current settings and pens as a preset in this browser">+ save</button
 					>
 				</div>
 				<div class="settings-io">
 					<button
 						onclick={exportSettings}
-						title="download all current settings and layers as a JSON file">↓ export .json</button
+						title="download all current settings and pens as a JSON file">↓ export .json</button
 					>
 					<button
 						onclick={() => settingsFileInput?.click()}
-						title="load settings and layers from a previously exported JSON file"
+						title="load settings and pens from a previously exported JSON file"
 						>↑ import .json</button
 					>
 				</div>
@@ -4772,14 +4776,14 @@
 			<section class="panel-group">
 				<div class="group-head">
 					<div class="group-title">
-						layers
+						pens
 						{@render picChip()}
-						<span class="group-sub">· one per pen</span>
+						<span class="group-sub">· drawn top to bottom</span>
 					</div>
 					{@render sectionTools('layers')}
 				</div>
 				{#if layersDiceOpen}
-					<div class="dice-config" role="group" aria-label="what the layers dice changes">
+					<div class="dice-config" role="group" aria-label="what the pens dice changes">
 						<div class="dice-config-title">the dice changes</div>
 						<div class="dice-chips">
 							{#each LAYER_DICE_PARTS as part (part)}
@@ -4816,7 +4820,7 @@
 							<input
 								type="checkbox"
 								bind:checked={layer.enabled}
-								title="include this layer in the render and export"
+								title="include this pen in the render and export"
 							/>
 							<InkSwatchPicker
 								color={layer.color}
@@ -4831,29 +4835,29 @@
 								class="layer-name"
 								type="text"
 								bind:value={layer.name}
-								title="layer name — becomes the layer label in the exported SVG"
+								title="pen name — becomes the layer label in the exported SVG"
 							/>
 							<button
 								class="icon-btn"
 								onclick={() => moveLayer(layer.id, -1)}
 								disabled={index === 0}
-								title="move up — layers draw top to bottom">▲</button
+								title="move up — pens draw top to bottom">▲</button
 							>
 							<button
 								class="icon-btn"
 								onclick={() => moveLayer(layer.id, 1)}
 								disabled={index === layers.length - 1}
-								title="move down — layers draw top to bottom">▼</button
+								title="move down — pens draw top to bottom">▼</button
 							>
 							<button
 								class="icon-btn remove"
 								onclick={() => removeLayer(layer.id)}
 								disabled={layers.length <= 1}
-								title="remove layer">✕</button
+								title="remove pen">✕</button
 							>
 						</div>
 						<details class="layer-settings">
-							<summary title="channel, hatch angles and per-layer overrides">
+							<summary title="channel, hatch angles and this pen's own overrides">
 								settings
 								{#if overrideCount(layer) > 0}
 									<span class="override-count"
@@ -4862,7 +4866,7 @@
 								{/if}
 							</summary>
 							<div class="layer-row">
-								<label title="which image channel drives this layer's ink amount">
+								<label title="which image channel drives this pen's ink amount">
 									channel
 									<select bind:value={layer.channel}>
 										{#each Object.entries(CHANNEL_LABELS) as [value, label] (value)}
@@ -5000,7 +5004,7 @@
 					</div>
 				{/each}
 				<div class="layers-actions">
-					<button onclick={addLayer} title="add a new pen layer">+ add layer</button>
+					<button onclick={addLayer} title="add a new pen">+ add pen</button>
 				</div>
 			</section>
 
@@ -5034,8 +5038,8 @@
 				<div
 					class="fit-title"
 					title={pageRequired
-						? 'the page these pictures are placed on. Several pictures need one, so it can change but not go'
-						: 'compose onto a fixed page instead: the render takes the shape of the page, the picture is placed on it (reposition moves, sizes and turns it), and the margin below is masked — click the active size again (or pick nothing in the list) to turn it off'}
+						? 'the page the pictures are placed on. Several pictures always need one'
+						: 'compose on a fixed page: the picture is placed on it (reposition moves, sizes and turns it) and the margin is masked. Click the active size again to turn it off'}
 				>
 					output format
 				</div>
@@ -5106,7 +5110,7 @@
 				{#if resolvedFormat}
 					<label
 						class="slider-row"
-						title="masked margin — a band this wide around the page edge is kept clear of ink, whatever the composition puts there"
+						title="masked margin: a band this wide along the page edge stays clear of ink"
 					>
 						<span>margin (mm)</span>
 						<input
@@ -5274,7 +5278,7 @@
 						</div>
 						<div
 							class="stat-row"
-							title="tonal regions found by segmentation, across all enabled layers"
+							title="tonal regions found by segmentation, across all enabled pens"
 						>
 							<svg viewBox="0 0 16 16" aria-hidden="true">
 								<circle cx="6" cy="6.2" r="4.2" />
@@ -5283,7 +5287,7 @@
 							<span class="stat-label">regions</span>
 							<span class="stat-value">{status.regions}</span>
 						</div>
-						<div class="stat-row" title="hatch lines drawn, across all enabled layers">
+						<div class="stat-row" title="hatch lines drawn, across all enabled pens">
 							<svg viewBox="0 0 16 16" aria-hidden="true">
 								<path d="M2 7 7 2M2 12 12 2M4.5 14.5 14.5 4.5M9.5 14.5 14.5 9.5" />
 							</svg>
@@ -5765,9 +5769,24 @@
 	}
 
 	.tool-btn.dice,
+	.tool-btn.hold,
 	.tool-btn:hover,
 	.tool-btn.open {
 		color: var(--ink);
+	}
+
+	/* held down to preview — no scroll grab, text select or long-press
+	   callout while the finger stays on it */
+	.tool-btn.hold {
+		touch-action: none;
+		user-select: none;
+		-webkit-user-select: none;
+		-webkit-touch-callout: none;
+	}
+
+	.tool-btn.hold:disabled {
+		opacity: 0.35;
+		cursor: default;
 	}
 
 	.tool-btn.open {
@@ -5851,7 +5870,7 @@
 		}
 	}
 
-	/* what the layers dice may change — opens under the section title */
+	/* what the pens dice may change — opens under the section title */
 	.dice-config {
 		display: flex;
 		flex-direction: column;
@@ -6348,70 +6367,6 @@
 	}
 
 	/* ------------------------------------------------- image picker */
-
-	.image-picker {
-		display: flex;
-		gap: 0.5rem;
-		align-items: stretch;
-	}
-
-	.thumb {
-		padding: 0;
-		border: 1px solid var(--border);
-		border-radius: 8px;
-		background: #fff;
-		cursor: pointer;
-		overflow: hidden;
-		width: 64px;
-		height: 64px;
-		flex-shrink: 0;
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		font-size: 1.2rem !important;
-		color: var(--muted);
-		/* held down to preview — no scroll grab, text select or long-press
-		   image callout while the finger stays on it */
-		touch-action: none;
-		user-select: none;
-		-webkit-user-select: none;
-		-webkit-touch-callout: none;
-	}
-
-	.thumb img {
-		width: 100%;
-		height: 100%;
-		object-fit: cover;
-		border-radius: 0;
-		pointer-events: none;
-	}
-
-	.browse-btn {
-		flex: 1;
-		min-width: 0;
-		border: 1px dashed var(--border);
-		border-radius: 8px;
-		background: #fff;
-		cursor: pointer;
-		color: var(--ink);
-		display: flex;
-		flex-direction: column;
-		align-items: center;
-		justify-content: center;
-		gap: 0.2rem;
-		padding: 0.4rem;
-	}
-
-	.browse-btn:hover {
-		border-color: var(--muted);
-	}
-
-	.browse-sub {
-		font-family: 'serif-text', serif;
-		font-size: 0.66rem;
-		color: var(--muted);
-		font-weight: normal;
-	}
 
 	/* ------------------------------------------------- controls */
 
@@ -7362,10 +7317,6 @@
 		height: 2px;
 		opacity: 0.01;
 		pointer-events: none;
-	}
-
-	.thumb-video {
-		font-size: 1.5rem;
 	}
 
 	.video-name {
